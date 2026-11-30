@@ -1,0 +1,21 @@
+# secrets
+.env
+.env.*
+!.env.example
+
+# python
+__pycache__/
+*.pyc
+.venv/
+.pytest_cache/
+*.db
+*.sqlite3
+
+# node / expo
+node_modules/
+.expo/
+dist/
+web-build/
+*.log
+.DS_Store
+.sync/
