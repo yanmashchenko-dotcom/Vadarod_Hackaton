@@ -86,7 +86,7 @@ cp .env.example .env             # впишите GEMINI_API_KEY=... или ANTH
 - При первом старте создаётся `vadarod.db` с демо-данными (44 операции за 3 месяца, 8 контрагентов). Чтобы сбросить — удалите `vadarod.db`.
 - `DEMO_TODAY=2026-12-02` в `.env` фиксирует «сегодня» для предсказуемого демо.
 - Ключ LLM хранится только в `backend/.env` (файл в `.gitignore`) и никогда не попадает в клиент.
-- **LLM-провайдер:** Google Gemini (`GEMINI_API_KEY` из aistudio.google.com, есть бесплатный уровень; модель `GEMINI_MODEL`, по умолчанию `gemini-2.5-flash`) или Anthropic (`ANTHROPIC_API_KEY`). Достаточно одного ключа; явный выбор — `LLM_PROVIDER=gemini|anthropic`.
+- **LLM-провайдер:** Google Gemini (`GEMINI_API_KEY` из aistudio.google.com, есть бесплатный уровень; модель `GEMINI_MODEL`, по умолчанию `gemini-3.8-flash`; на бесплатном уровне у каждой модели свой дневной лимит, `-lite`-модели дают больше запросов) или Anthropic (`ANTHROPIC_API_KEY`). Достаточно одного ключа; явный выбор — `LLM_PROVIDER=gemini|anthropic`.
 
 ### 2. Мобильное приложение (Expo Go)
 
