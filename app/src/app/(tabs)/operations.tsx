@@ -1,6 +1,6 @@
 import { Ionicons } from '@expo/vector-icons';
 import { useState } from 'react';
-import { Pressable, StyleSheet, Text, View } from 'react-native';
+import { Pressable, ScrollView, StyleSheet, Text, View } from 'react-native';
 
 import { api } from '../../api/client';
 import type { Transaction } from '../../api/types';
@@ -68,7 +68,7 @@ export default function OperationsScreen() {
         <LoadingState />
       )}
 
-      <View style={styles.filters} accessibilityRole="tablist">
+      <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={styles.filters} accessibilityRole="tablist">
         {FILTERS.map((f) => (
           <Pressable
             key={f.id}
@@ -80,7 +80,7 @@ export default function OperationsScreen() {
             <Text style={[styles.filterText, filter === f.id && { color: colors.text }]}>{f.label}</Text>
           </Pressable>
         ))}
-      </View>
+      </ScrollView>
       {toast && <Text style={[typography.small, { color: colors.success }]} accessibilityLiveRegion="polite">{toast}</Text>}
       <Divider />
 
@@ -158,7 +158,7 @@ function TxRow({ tx, onPress }: { tx: Transaction; onPress: () => void }) {
 
 const styles = StyleSheet.create({
   big: { fontFamily: fonts.extrabold, fontSize: 36, lineHeight: 42, color: colors.text, marginVertical: 8, letterSpacing: -0.8 },
-  filters: { flexDirection: 'row', flexWrap: 'wrap', gap: 6, padding: 4, borderRadius: radii.pill, borderWidth: 1, borderColor: colors.border, alignSelf: 'flex-start', backgroundColor: 'rgba(32,19,31,0.55)' },
+  filters: { flexDirection: 'row', gap: 4, padding: 4, borderRadius: radii.pill, borderWidth: 1, borderColor: colors.border, alignSelf: 'flex-start', backgroundColor: 'rgba(32,19,31,0.55)' },
   filter: { paddingHorizontal: 14, paddingVertical: 8, borderRadius: radii.pill },
   filterActive: { backgroundColor: colors.primaryButton },
   filterText: { fontFamily: fonts.semibold, fontSize: 13, color: colors.textMuted },
