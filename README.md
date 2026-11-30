@@ -58,7 +58,7 @@ app/  (Expo SDK 58, Expo Router, TypeScript)          backend/  (FastAPI, SQLAlc
 - **services/** — чистые функции без LLM и БД: `classification.py` (правила), `tax.py` (расчёт с шагами и формулой), `ledger.py` (книга доходов и расходов), `periods.py`, `tax_config.py`.
 - **mock_bank/** — сервис (единственное место, где меняются деньги) и REST-роутер. Инструменты агента вызывают тот же сервис, что и REST.
 - **tools/** — 12 инструментов: `get_balance`, `list_transactions`, `find_counterparty`, `create_payment`, `get_payment`, `cancel_payment`, `get_tax_summary`, `get_tax_due`, `get_ledger`, `classify_transaction`, `suggest_category`, `set_transaction_category`.
-- **agent/** — `llm.py` (интерфейс провайдера), `anthropic_provider.py`, `loop.py` (цикл и события), `prompts.py`, `router.py`. Чтобы сменить LLM — реализуйте `LLMProvider.stream_turn`.
+- **agent/** — `llm.py` (интерфейс провайдера), `anthropic_provider.py`, `gemini_provider.py` (REST + SSE, function calling), `loop.py` (цикл и события), `prompts.py`, `router.py`. Чтобы сменить LLM — реализуйте `LLMProvider.stream_turn`.
 - Деньги хранятся в копейках (`int`), округление налога — `ROUND_HALF_UP` до копеек.
 
 ### События стрима (`POST /api/agent/chat`, `application/x-ndjson`)
@@ -78,7 +78,7 @@ app/  (Expo SDK 58, Expo Router, TypeScript)          backend/  (FastAPI, SQLAlc
 cd backend
 python3 -m venv .venv            # или: uv venv --python 3.12 .venv
 .venv/bin/pip install -r requirements.txt
-cp .env.example .env             # впишите ANTHROPIC_API_KEY=...
+cp .env.example .env             # впишите GEMINI_API_KEY=... или ANTHROPIC_API_KEY=...
 .venv/bin/uvicorn app.main:app --host 0.0.0.0 --port 8000
 ```
 
@@ -86,6 +86,7 @@ cp .env.example .env             # впишите ANTHROPIC_API_KEY=...
 - При первом старте создаётся `vadarod.db` с демо-данными (44 операции за 3 месяца, 8 контрагентов). Чтобы сбросить — удалите `vadarod.db`.
 - `DEMO_TODAY=2026-12-02` в `.env` фиксирует «сегодня» для предсказуемого демо.
 - Ключ LLM хранится только в `backend/.env` (файл в `.gitignore`) и никогда не попадает в клиент.
+- **LLM-провайдер:** Google Gemini (`GEMINI_API_KEY` из aistudio.google.com, есть бесплатный уровень; модель `GEMINI_MODEL`, по умолчанию `gemini-2.5-flash`) или Anthropic (`ANTHROPIC_API_KEY`). Достаточно одного ключа; явный выбор — `LLM_PROVIDER=gemini|anthropic`.
 
 ### 2. Мобильное приложение (Expo Go)
 
@@ -113,7 +114,7 @@ npm run export:web               # статическая сборка в app/di
 ### Тесты и проверки
 
 ```bash
-cd backend && .venv/bin/pytest -q     # 53 теста: налоги, классификация, подтверждение платежа, ошибки API, цикл агента
+cd backend && .venv/bin/pytest -q     # 58 тестов: налоги, классификация, подтверждение платежа, ошибки API, цикл агента, провайдер Gemini
 cd app && npm test                    # 21 тест: форматирование сумм, разбор шагов/NDJSON, состояние подтверждения
 cd app && npm run lint                # проверка типов TypeScript
 ```
@@ -138,12 +139,14 @@ cd app && npm run lint                # проверка типов TypeScript
 | В приложении «Нет связи с сервером» | backend запущен с `--host 0.0.0.0`? В `app/.env` IP компьютера, а не localhost? Телефон в той же Wi-Fi? Файрвол macOS пропускает Python? После правки `.env` перезапустите `npm start`. |
 | Expo Go: «Project is incompatible with this version of Expo Go» | Проект на SDK 58. Обновите Expo Go или выполните `npx expo install --fix`. |
 | Телефон не открывает QR | Разные сети или корпоративный Wi-Fi — используйте `npm run start:tunnel`. |
-| «LLM не настроен» в чате | Впишите `ANTHROPIC_API_KEY` в `backend/.env` и перезапустите uvicorn. |
+| «LLM не настроен» в чате | Впишите `GEMINI_API_KEY` (или `ANTHROPIC_API_KEY`) в `backend/.env` и перезапустите uvicorn. |
+| «Неверный ANTHROPIC_API_KEY», хотя ключ от Gemini | Ключ записан не в ту строку: используйте `GEMINI_API_KEY=`. |
+| «Превышен лимит запросов бесплатного Gemini» | Бесплатный уровень ограничивает запросы в минуту — подождите минуту. |
 | `python3` старше 3.11 (macOS) | Поставьте Python 3.12: `curl -LsSf https://astral.sh/uv/install.sh \| sh && ~/.local/bin/uv python install 3.12`, затем `uv venv --python 3.12 .venv`. |
 | Хочу начать демо с чистого листа | Остановите backend, удалите `backend/vadarod.db`, запустите снова. |
 
 ## Конфигурация
 
-`backend/.env`: `ANTHROPIC_API_KEY`, `LLM_MODEL` (по умолчанию `claude-opus-5-5`), `LLM_FALLBACKS`, `DATABASE_URL`, `CORS_ORIGINS`, `OWNER_NAME`, `DEMO_TODAY`.
+`backend/.env`: `LLM_PROVIDER`, `GEMINI_API_KEY`, `GEMINI_MODEL`, `ANTHROPIC_API_KEY`, `LLM_MODEL` (по умолчанию `claude-opus-5-5`), `LLM_FALLBACKS`, `DATABASE_URL`, `CORS_ORIGINS`, `OWNER_NAME`, `DEMO_TODAY`.
 `app/.env`: `EXPO_PUBLIC_API_URL`.
 Налоговый режим: `backend/app/services/tax_config.py` (УСН, 6 %, ежемесячно, срок уплаты 22-го — **TODO: проверить по актуальным правилам для ИП в РБ**).

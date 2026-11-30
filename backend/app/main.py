@@ -59,7 +59,7 @@ def create_app() -> FastAPI:
 
     @app.get("/api/health", tags=["meta"])
     def health() -> dict:
-        return {"status": "ok", "llm_configured": bool(settings.anthropic_api_key)}
+        return {"status": "ok", "llm_configured": settings.llm_configured}
 
     @app.get("/api/meta", tags=["meta"])
     def meta() -> dict:
@@ -69,7 +69,7 @@ def create_app() -> FastAPI:
             "disclaimer": DISCLAIMER,
             "tax": {"regime": TAX_CONFIG.regime, "regime_title": TAX_CONFIG.regime_title,
                     "rate_percent": str((TAX_CONFIG.rate * 100).normalize()), "period": TAX_CONFIG.period},
-            "llm_configured": bool(settings.anthropic_api_key),
+            "llm_configured": settings.llm_configured,
         }
 
     @app.get("/api/audit", response_model=list[AuditEventOut], tags=["audit"])

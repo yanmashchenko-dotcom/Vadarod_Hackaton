@@ -10,6 +10,7 @@ from pydantic import BaseModel, Field, model_validator
 from ..config import get_settings
 from ..tools.bank_tools import REGISTRY
 from .anthropic_provider import AnthropicProvider
+from .gemini_provider import GeminiProvider
 from .llm import LLMProvider, NotConfiguredProvider
 from .loop import AgentRunner, describe_ui_event
 
@@ -35,7 +36,10 @@ class ChatRequest(BaseModel):
 
 def make_provider() -> LLMProvider:
     s = get_settings()
-    if not s.anthropic_api_key:
+    provider = s.resolved_llm_provider
+    if provider == "gemini":
+        return GeminiProvider(s.gemini_api_key, s.gemini_model)
+    if provider != "anthropic":
         return NotConfiguredProvider()
     return AnthropicProvider(s.anthropic_api_key, s.llm_model, fallbacks=s.llm_fallbacks)
 

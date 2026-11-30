@@ -63,7 +63,7 @@ export default function ChatScreen() {
       {meta.data && !meta.data.llm_configured && (
         <View style={styles.bannerWarn}>
           <Ionicons name="key-outline" size={16} color={colors.warning} />
-          <Text style={[typography.small, { color: colors.text, flex: 1 }]}>LLM не настроен: добавьте ANTHROPIC_API_KEY в backend/.env.</Text>
+          <Text style={[typography.small, { color: colors.text, flex: 1 }]}>LLM не настроен: добавьте GEMINI_API_KEY или ANTHROPIC_API_KEY в backend/.env.</Text>
         </View>
       )}
 
