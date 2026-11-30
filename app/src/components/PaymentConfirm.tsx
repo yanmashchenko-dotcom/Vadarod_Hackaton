@@ -5,7 +5,7 @@ import { useEffect } from 'react';
 import { Modal, Platform, Pressable, ScrollView, StyleSheet, Text, View } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
-import { isSheetOpen, type ConfirmationState } from '../lib/confirmation';
+import type { ConfirmationState } from '../lib/confirmation';
 import { formatBYN } from '../lib/format';
 import { useLayout } from '../lib/useLayout';
 import { colors, fonts, radii, typography } from '../theme';
@@ -31,7 +31,6 @@ const haptic = (fn: () => Promise<void>) => {
 export function PaymentConfirm({ state, onConfirm, onCancel, onClose }: Props) {
   const { wide } = useLayout();
   const insets = useSafeAreaInsets();
-  const open = isSheetOpen(state);
 
   useEffect(() => {
     if (state.phase === 'awaiting') haptic(() => Haptics.notificationAsync(Haptics.NotificationFeedbackType.Warning));
@@ -39,7 +38,7 @@ export function PaymentConfirm({ state, onConfirm, onCancel, onClose }: Props) {
     if (state.phase === 'failed') haptic(() => Haptics.notificationAsync(Haptics.NotificationFeedbackType.Error));
   }, [state.phase]);
 
-  if (!open || state.phase === 'idle') return null;
+  if (state.phase === 'idle') return null;
   const p = state.payment;
   const submitting = state.phase === 'submitting';
   const done = state.phase === 'executed' || state.phase === 'cancelled' || (state.phase === 'failed' && !state.canRetry);
