@@ -18,6 +18,7 @@ from ..schemas import (
     TaxSummaryOut,
     TransactionOut,
 )
+from ..services import supplier_risk
 from ..services.classification import CATEGORIES, Category
 from ..services.ledger import Ledger
 from ..services.money import from_minor
@@ -58,6 +59,11 @@ def invoice_out(invoice: Invoice) -> InvoiceOut:
 
 
 def counterparty_check(cp: Counterparty) -> CounterpartyCheck:
+    assessment = supplier_risk.assessment(cp)
+    if assessment is not None:
+        high_risk, description = assessment
+        return CounterpartyCheck(status="high" if high_risk else "none_found",
+                                 warning=description, source="Синтетический реестр RISK")
     demo_flags = {
         "191234575": ("high", "По демо-реестру у ООО «Ромашка-Плюс» есть просроченная задолженность."),
         "199003001": ("high", "По демо-реестру ООО «Вектор» зарегистрировано вчера."),

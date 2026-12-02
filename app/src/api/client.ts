@@ -28,23 +28,34 @@ export async function toApiError(res: Response): Promise<ApiError> {
   return new ApiError(`Сервер вернул ошибку ${res.status}`, 'http_error', res.status);
 }
 
+const READ_TIMEOUT_MS = 8_000;
+
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
   assertApiConfigured();
-  let res: Response;
+  const controller = !init?.method || init.method === 'GET' ? new AbortController() : undefined;
+  const timeout = controller ? setTimeout(() => controller.abort(), READ_TIMEOUT_MS) : undefined;
   try {
-    res = await fetch(`${API_URL}${path}`, {
+    const res = await fetch(`${API_URL}${path}`, {
       ...init,
+      signal: controller?.signal ?? init?.signal,
       headers: { 'Content-Type': 'application/json', ...(init?.headers ?? {}) },
+    }).catch(() => {
+      throw new ApiError(
+        `Нет связи с сервером ${API_URL}. Проверьте, что сервер приложения доступен.`,
+        'network_error',
+        0,
+      );
     });
-  } catch {
-    throw new ApiError(
-      `Нет связи с сервером ${API_URL}. Проверьте, что сервер приложения доступен.`,
-      'network_error',
-      0,
-    );
+    if (!res.ok) throw await toApiError(res);
+    return await res.json() as T;
+  } catch (error) {
+    if (controller?.signal.aborted) {
+      throw new ApiError('Сервер долго отвечает. Попробуйте ещё раз.', 'request_timeout', 0);
+    }
+    throw error;
+  } finally {
+    clearTimeout(timeout);
   }
-  if (!res.ok) throw await toApiError(res);
-  return (await res.json()) as T;
 }
 
 const qs = (params: Record<string, string | number | boolean | undefined | null>) => {

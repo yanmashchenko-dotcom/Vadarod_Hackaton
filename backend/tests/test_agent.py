@@ -383,3 +383,93 @@ def test_chat_endpoint_non_stream_fallback(client, fake_runner):
 
 def test_chat_requires_message_or_event(client):
     assert client.post("/api/agent/chat", json={}).status_code == 422
+
+
+def test_risky_first_transfer_waits_for_explicit_yes_or_no(client, db, otp_sender):
+    from sqlalchemy import func, select
+
+    from app.models import Payment
+
+    runner = AgentRunner(NotConfiguredProvider(), REGISTRY, get_settings())
+    request = "Переведи 120 BYN ООО «Меридиан Старт» за услуги"
+    before = client.get("/bank/account").json()["primary"]["balance"]
+
+    warning = run(runner, request)
+    assert "2,1 из 5" in warning[-1]["text"]
+    assert "работает с 02.08.2026 (4 мес.)" in warning[-1]["text"]
+    assert all(event["type"] != "confirmation_required" for event in warning)
+    assert db.scalar(select(func.count()).select_from(Payment)) == 0
+
+    conversation_id = warning[-1]["conversation_id"]
+    assert "Ответь «да» или «нет»" in run(runner, "наверное", conversation_id)[-1]["text"]
+    assert "Черновик не создан" in run(runner, "нет", conversation_id)[-1]["text"]
+    assert db.scalar(select(func.count()).select_from(Payment)) == 0
+
+    run(runner, request, conversation_id)
+    accepted = run(runner, "да", conversation_id)
+    draft = next(event["payment"] for event in accepted if event["type"] == "confirmation_required")
+    assert draft["amount"] == 120
+    assert draft["purpose"] == "за услуги"
+    assert draft["counterparty"]["unp"] == "199004001"
+    assert draft["status"] == "draft"
+    assert not otp_sender
+    assert client.get("/bank/account").json()["primary"]["balance"] == before
+
+    from test_payments import confirm, request_code
+
+    request_code(client, draft, otp_sender)
+    assert confirm(client, draft, otp_sender).status_code == 200
+    subsequent = run(runner, request, conversation_id)
+    assert any(event["type"] == "confirmation_required" for event in subsequent)
+
+
+def test_new_supplier_tenure_and_rating_have_separate_effects(client):
+    runner = AgentRunner(NotConfiguredProvider(), REGISTRY, get_settings())
+    young = run(runner, "Переведи 120 BYN ООО «Рубеж Снаб» за услуги")
+    assert "4,2 из 5" in young[-1]["text"]
+    assert "компания работает меньше года" in young[-1]["text"]
+    assert all(event["type"] != "confirmation_required" for event in young)
+
+    established = run(runner, "Переведи 120 BYN ООО «Горизонт Сервис» за услуги")
+    draft = next(event["payment"] for event in established if event["type"] == "confirmation_required")
+    assert "4,7 из 5" in draft["counterparty_checks"][0]["warning"]
+    assert draft["counterparty_checks"][0]["status"] == "none_found"
+
+
+def test_model_cannot_create_risky_draft_before_user_agrees(client, db):
+    from sqlalchemy import select
+
+    from app.models import Counterparty, Payment
+
+    supplier_id = db.scalar(select(Counterparty.id).where(Counterparty.unp == "199004001"))
+    provider = FakeProvider([
+        ("", [ToolCall("draft", "create_payment", {
+            "counterparty_id": supplier_id, "amount": 120, "purpose": "Доставка",
+        })]),
+    ])
+    runner = AgentRunner(provider, REGISTRY, get_settings())
+    events = run(runner, "Оплати счёт ООО Меридиан Старт на 120 рублей за доставку")
+    assert "риск повышен" in events[-1]["text"]
+    assert not any(event["type"] == "confirmation_required" for event in events)
+    assert db.scalar(select(Payment.id)) is None
+
+
+@pytest.mark.parametrize("message", [
+    "напиши тернарный поиск с++",
+    "напиши мне тернарный поиск с c++",
+    "Пожалуйста, реализуй бинарный поиск",
+    "Write a script in Python",
+])
+def test_programming_requests_are_redirected_before_model_and_tools(message, db):
+    runner = AgentRunner(FakeProvider([]), REGISTRY, get_settings())
+    events = run(runner, message)
+    assert [event["type"] for event in events] == ["run_started", "done"]
+    assert "Что нужно по банку?" in events[-1]["text"]
+
+
+def test_payment_code_question_still_reaches_model(db):
+    provider = FakeProvider([("Код можно запросить в карточке платежа.", [])])
+    runner = AgentRunner(provider, REGISTRY, get_settings())
+    events = run(runner, "Напиши код подтверждения платежа")
+    assert provider.seen_messages
+    assert "карточке платежа" in events[-1]["text"]
