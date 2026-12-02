@@ -1,20 +1,140 @@
 import { Ionicons } from '@expo/vector-icons';
-import { useState } from 'react';
+import { useEffect, useRef, useState, type ComponentRef } from 'react';
 import { Platform, Pressable, StyleSheet, TextInput, View } from 'react-native';
 
 import { colors, fonts, radii } from '../theme';
 
+interface Dictation {
+  lang: string;
+  continuous: boolean;
+  interimResults: boolean;
+  processLocally: boolean;
+  onresult: ((event: { results: ArrayLike<ArrayLike<{ transcript: string }>> }) => void) | null;
+  onerror: ((event: { error: string }) => void) | null;
+  onend: (() => void) | null;
+  start(): void;
+  stop(): void;
+  abort(): void;
+}
+
+interface LocalRecognition {
+  new (): Dictation;
+  available?: (options: { langs: string[]; processLocally: true }) => Promise<string>;
+  install?: (options: { langs: string[]; processLocally: true }) => Promise<boolean>;
+}
+
 interface Props {
   onSend: (text: string) => void;
   onPlus: () => void;
-  onMic: () => void;
+  onMic: (message: string) => void;
   busy: boolean;
 }
 
 /** Поле ввода как в макете: «+» слева, микрофон и круглая кнопка отправки справа. */
 export function Composer({ onSend, onPlus, onMic, busy }: Props) {
   const [text, setText] = useState('');
-  const canSend = text.trim().length > 0 && !busy;
+  const inputRef = useRef<ComponentRef<typeof TextInput>>(null);
+  const recognition = useRef<Dictation | null>(null);
+  const installing = useRef(false);
+  const [listening, setListening] = useState(false);
+
+  useEffect(() => () => {
+    const active = recognition.current;
+    if (!active) return;
+    recognition.current = null;
+    active.abort();
+  }, []);
+
+  const toggleMic = async () => {
+    if (installing.current) return;
+    if (recognition.current) {
+      recognition.current.stop();
+      return;
+    }
+    if (busy) return;
+    if (Platform.OS !== 'web') {
+      inputRef.current?.focus();
+      onMic('Нажми микрофон на клавиатуре, чтобы продиктовать сообщение.');
+      return;
+    }
+
+    const browser = globalThis as typeof globalThis & {
+      SpeechRecognition?: LocalRecognition;
+      webkitSpeechRecognition?: LocalRecognition;
+    };
+    if (!browser.isSecureContext) {
+      onMic('Для доступа к микрофону открой RISK через localhost или HTTPS.');
+      return;
+    }
+
+    const Recognition = browser.SpeechRecognition ?? browser.webkitSpeechRecognition;
+    if (!Recognition || !('processLocally' in Recognition.prototype)) {
+      inputRef.current?.focus();
+      onMic('Этот браузер не поддерживает локальную диктовку. Можно использовать системную диктовку.');
+      return;
+    }
+
+    const active = new Recognition();
+    const prefix = text.trimEnd();
+    active.lang = 'ru-RU';
+    active.processLocally = true;
+    active.continuous = true;
+    active.interimResults = true;
+    const finish = () => {
+      if (recognition.current !== active) return;
+      recognition.current = null;
+      setListening(false);
+    };
+    active.onresult = ({ results }) => {
+      if (recognition.current !== active) return;
+      const transcript = Array.from(results, (result) => result[0].transcript.trim())
+        .filter(Boolean).join(' ');
+      setText([prefix, transcript].filter(Boolean).join(' '));
+    };
+    active.onend = finish;
+    active.onerror = ({ error }) => {
+      if (recognition.current !== active) return;
+      finish();
+      const messages: Record<string, string> = {
+        'not-allowed': 'Доступ к микрофону запрещён. Разреши его для этой страницы в браузере.',
+        'service-not-allowed': 'Браузер заблокировал распознавание речи. Открой RISK в обычном окне Chrome или используй системную диктовку.',
+        'audio-capture': 'Браузер не смог открыть микрофон. Проверь выбранный микрофон и доступ к нему в настройках macOS.',
+        'no-speech': 'Речь не слышна. Нажми микрофон и начни говорить.',
+        'language-not-supported': 'Этот браузер не поддерживает локальную диктовку на русском.',
+        'language-unavailable': 'Русский языковой пакет для локальной диктовки недоступен.',
+        network: 'Браузер не смог запустить распознавание речи. Попробуй системную диктовку.',
+      };
+      onMic(error === 'aborted' ? '' : messages[error] ?? `Ошибка диктовки (${error}). Попробуй ещё раз.`);
+    };
+    recognition.current = active;
+    setListening(true);
+    onMic('');
+    try {
+      if (Recognition.install) {
+        installing.current = true;
+        onMic('Подготавливаем русский язык для диктовки…');
+        const options = { langs: [active.lang], processLocally: true as const };
+        const status = await Recognition.available?.(options);
+        if (recognition.current !== active) return;
+        const ready = status === 'available' || (status !== 'unavailable' && await Recognition.install(options));
+        if (recognition.current !== active) return;
+        if (!ready) {
+          finish();
+          onMic('Браузер не смог установить русский язык для локальной диктовки.');
+          return;
+        }
+        onMic('');
+      }
+      active.start();
+    } catch {
+      finish();
+      onMic('Не удалось запустить диктовку. Проверь доступ к микрофону и настройки браузера.');
+    } finally {
+      installing.current = false;
+    }
+  };
+
+  const canSend = text.trim().length > 0 && !busy && !listening;
   const submit = () => {
     if (!canSend) return;
     onSend(text);
@@ -24,6 +144,7 @@ export function Composer({ onSend, onPlus, onMic, busy }: Props) {
     <View style={styles.wrap}>
       <IconButton icon="add" label="Примеры запросов" onPress={onPlus} />
       <TextInput
+        ref={inputRef}
         style={styles.input}
         value={text}
         onChangeText={setText}
@@ -33,10 +154,14 @@ export function Composer({ onSend, onPlus, onMic, busy }: Props) {
         returnKeyType="send"
         submitBehavior="submit"
         multiline={false}
-        editable={!busy}
+        editable={!busy && !listening}
         accessibilityLabel="Сообщение агенту"
       />
-      <IconButton icon="mic-outline" label="Голосовой ввод" onPress={onMic} />
+      <IconButton
+        icon={listening ? 'stop-circle-outline' : 'mic-outline'}
+        label={listening ? 'Готово' : 'Голосовой ввод'}
+        onPress={toggleMic}
+      />
       <Pressable
         onPress={submit}
         disabled={!canSend}

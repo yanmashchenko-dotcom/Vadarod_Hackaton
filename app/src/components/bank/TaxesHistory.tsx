@@ -1,17 +1,17 @@
 import { router } from 'expo-router';
-import { useMemo, useState } from 'react';
+import { useMemo, useState, type ReactNode } from 'react';
 import { Pressable, StyleSheet, Text, View } from 'react-native';
 
 import { api } from '../../api/client';
 import type { TaxSummary } from '../../api/types';
-import { Button } from '../../components/Button';
-import { ChamferCard } from '../../components/ChamferCard';
-import { Divider } from '../../components/Divider';
-import { BracketLabel, SectionLabel, Tag } from '../../components/Labels';
-import { OutlineTitle } from '../../components/OutlineTitle';
-import { Screen } from '../../components/Screen';
-import { SegmentBar } from '../../components/SegmentBar';
-import { ErrorState, LoadingState } from '../../components/StateViews';
+import { Button } from '../Button';
+import { ChamferCard } from '../ChamferCard';
+import { Divider } from '../Divider';
+import { BracketLabel, SectionLabel, Tag } from '../Labels';
+import { OutlineTitle } from '../OutlineTitle';
+import { Screen } from '../Screen';
+import { SegmentBar } from '../SegmentBar';
+import { ErrorState, LoadingState } from '../StateViews';
 import { formatBYN, formatDate, periodLabel } from '../../lib/format';
 import { useApi } from '../../lib/useApi';
 import { useChat } from '../../store/chat';
@@ -36,7 +36,7 @@ function recentPeriods(today = new Date()): string[] {
   return [...res, prevQ];
 }
 
-export default function TaxesScreen() {
+export function TaxesHistory({ navigation }: { navigation: ReactNode }) {
   const due = useApi(() => api.taxDue(), []);
   const periods = useMemo(() => recentPeriods(), []);
   const [period, setPeriod] = useState<string | null>(null);
@@ -47,13 +47,14 @@ export default function TaxesScreen() {
   const busy = useChat((s) => s.busy);
 
   const payViaAgent = () => {
-    router.navigate('/');
+    router.navigate('/chat');
     void send('Оплати налог');
   };
 
   return (
-    <Screen onRefresh={due.reload} refreshing={false}>
-      <SectionLabel>Налоги и учёт</SectionLabel>
+    <Screen onRefresh={() => { void due.reload(); void summary.reload(); void ledger.reload(); }}
+      refreshing={due.loading && !!due.data}>
+      {navigation}
       <OutlineTitle solid="Налог" outline="УСН" />
 
       {due.error ? (

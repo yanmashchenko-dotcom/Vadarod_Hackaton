@@ -1,10 +1,15 @@
 """ORM/доменные объекты → Pydantic-схемы ответа."""
+from decimal import Decimal
+
+from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from ..models import Account, Counterparty, Payment, Transaction
+from ..models import Account, AuditEvent, Counterparty, Invoice, Payment, Transaction
 from ..schemas import (
     AccountOut,
+    CounterpartyCheck,
     CounterpartyOut,
+    InvoiceOut,
     LedgerOut,
     LedgerRowOut,
     PaymentCreatedOut,
@@ -42,19 +47,58 @@ def transaction_out(t: Transaction) -> TransactionOut:
         category=t.category, category_title=CATEGORIES[cat].title if cat else "Требует проверки",
         category_source=t.category_source, category_reason=t.category_reason,
         category_confidence=t.category_confidence, needs_review=t.needs_review, tax_effect=effect,
-        tax_period=t.tax_period,
+        tax_period=t.tax_period, source=f"Mock API · операция #{t.id}",
     )
+
+
+def invoice_out(invoice: Invoice) -> InvoiceOut:
+    return InvoiceOut(id=invoice.id, number=invoice.number, date=invoice.received_at,
+                      counterparty=counterparty_out(invoice.counterparty), amount=byn(invoice.amount_minor),
+                      purpose=invoice.purpose)
+
+
+def counterparty_check(cp: Counterparty) -> CounterpartyCheck:
+    demo_flags = {
+        "191234575": ("high", "По демо-реестру у ООО «Ромашка-Плюс» есть просроченная задолженность."),
+        "199003001": ("high", "По демо-реестру ООО «Вектор» зарегистрировано вчера."),
+        "191234567": ("none_found", "В демонстрационном реестре ООО «Ромашка» риск-признаков нет."),
+    }
+    status, warning = demo_flags.get(cp.unp, (
+        "unknown", f"Для «{cp.name}» записей в демонстрационном реестре нет.",
+    ))
+    return CounterpartyCheck(status=status, warning=warning, source="Синтетический реестр RISK")
 
 
 def payment_out(db: Session, p: Payment, *, with_token: bool = False) -> PaymentOut:
     account = service.get_account(db, p.account_id)
-    pending = p.status == "pending_confirmation"
+    pending = p.status in {"draft", "awaiting_otp", "pending_confirmation"}
     balance_after = account.balance_minor - p.amount_minor if pending else account.balance_minor
+    receipt = None
+    balance_before = None
+    if p.status == "executed":
+        confirmation = db.scalar(select(AuditEvent.details).where(
+            AuditEvent.entity == "payment", AuditEvent.entity_id == p.id, AuditEvent.action == "payment.confirmed",
+        ).order_by(AuditEvent.id.desc()).limit(1))
+        receipt = (confirmation or {}).get("receipt")
+        recorded_after = (confirmation or {}).get("balance_after")
+        if recorded_after is not None:
+            balance_after = int(Decimal(recorded_after) * 100)
+            balance_before = byn(balance_after + p.amount_minor)
+    invoices = [db.get(Invoice, invoice_id) for invoice_id in p.invoice_ids or []]
+    recipients = ([invoice.counterparty for invoice in invoices if invoice]
+                  if p.invoice_ids else [p.counterparty] if p.destination_account_id is None else [])
+    checks = [counterparty_check(cp) for cp in {cp.id: cp for cp in recipients}.values() if cp.kind == "supplier"]
+    context = p.decision_context or {}
     data = dict(
         id=p.id, status=p.status, amount=byn(p.amount_minor), purpose=p.purpose, tax_period=p.tax_period,
         counterparty=counterparty_out(p.counterparty), account_id=p.account_id, balance_now=byn(account.balance_minor),
-        balance_after=byn(balance_after), created_at=p.created_at, decided_at=p.decided_at,
+        balance_before=balance_before, balance_after=byn(balance_after), created_at=p.created_at, decided_at=p.decided_at,
         failure_reason=p.failure_reason, transaction_id=service.payment_transaction_id(db, p),
+        risk=service.current_payment_risk(db, p, account) if pending else context.get("risk"),
+        deferred_amount=context.get("deferred_amount", 0), deferred_date=context.get("deferred_date"), receipt=receipt,
+        invoices=[invoice_out(row) for row in invoices if row], counterparty_checks=checks,
+        salary_items=[dict(counterparty=counterparty_out(service.get_counterparty(db, item["counterparty_id"])),
+                           amount=byn(item["amount_minor"])) for item in context.get("salary_items", [])],
     )
     if with_token:
         return PaymentCreatedOut(**data, confirm_token=p.confirm_token)

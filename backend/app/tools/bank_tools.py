@@ -4,16 +4,27 @@
 ВАЖНО: инструмента подтверждения платежа здесь нет и быть не должно. Токен
 подтверждения уходит только в UI (ui_event), в данные для LLM он не попадает.
 """
+import re
+import uuid
 from datetime import date
 from decimal import Decimal
 from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
+from ..errors import InsufficientFunds, ValidationFailed
+
+from sqlalchemy import select
+
+from ..errors import DemoApiFailure
+from ..mock_bank import documents as doc_service
+from ..mock_bank import search as cp_search
 from ..mock_bank import serializers as ser
 from ..mock_bank import service
+from ..models import Transaction
+from ..services import forecast as forecast_service
 from ..services.classification import CATEGORIES, Category, classify
-from ..services.money import fmt_byn, to_minor
+from ..services.money import fmt_byn, from_minor, to_minor
 from .registry import Tool, ToolContext, ToolOutput, ToolRegistry
 
 CATEGORY_HELP = "; ".join(f"{c.value} — {i.title}" for c, i in CATEGORIES.items())
@@ -29,12 +40,19 @@ def _tx_brief(t) -> dict:
         "id": o.id, "date": o.booked_at.date().isoformat(), "direction": o.direction, "amount_byn": o.amount,
         "counterparty": o.counterparty_name, "purpose": o.purpose, "category": o.category,
         "category_title": o.category_title, "category_reason": o.category_reason, "needs_review": o.needs_review,
+        "source": o.source,
     }
 
 
 def _payment_for_llm(ctx: ToolContext, p) -> dict:
     data = ser.payment_out(ctx.db, p).model_dump(mode="json")
-    data.pop("confirm_token", None)  # на всякий случай: токен никогда не уходит в LLM
+    data.pop("confirm_token", None)
+    if data["risk"] and not data["risk"]["shortfall"]:
+        data.pop("risk")
+    if not data["receipt"]:
+        data.pop("receipt")
+    if not data["invoices"]:
+        data.pop("invoices")
     return data
 
 
@@ -86,7 +104,30 @@ class FindCounterpartyParams(_Params):
 
 def find_counterparty(ctx: ToolContext, p: FindCounterpartyParams) -> ToolOutput:
     result, by_id = service.search_counterparties(ctx.db, p.query)
-    matches = [{**ser.counterparty_out(by_id[m.id]).model_dump(), "score": m.score} for m in result.matches]
+    matches = [{**ser.counterparty_out(by_id[m.id]).model_dump(), "score": m.score, "reliability": ser.counterparty_check(by_id[m.id]).model_dump()} for m in result.matches]
+    if not result.exact:
+        names = ctx.db.scalars(select(Transaction.counterparty_name).where(
+            Transaction.counterparty_id.is_(None)
+        ).distinct().order_by(Transaction.counterparty_name))
+        query = cp_search.normalize(p.query)
+        history_name = next((name for name in names if cp_search.normalize(name) == query), None)
+        if history_name:
+            note = (f"«{history_name}» найден в истории операций. В этих записях нет УНП и счёта "
+                    "получателя. Для нового перевода запроси платёжные реквизиты.")
+            return ToolOutput({
+                "query": p.query, "matches": [], "exact": False, "ambiguous": False,
+                "history_match": {"name": history_name, "has_payment_details": False}, "note": note,
+            }, note)
+    query_words = set(cp_search.normalize(p.query).split())
+    short_name_matches = [
+        match for match in matches
+        if query_words and query_words <= set(cp_search.normalize(match["name"]).split())
+    ]
+    if len(short_name_matches) > 1 and not re.search(cp_search.LEGAL_FORMS, p.query.lower()):
+        return ToolOutput({
+            "query": p.query, "matches": short_name_matches, "exact": False, "ambiguous": True,
+            "note": "Короткое название подходит нескольким получателям. Попроси выбрать по названию или УНП.",
+        }, f"Нужно выбрать получателя: {len(short_name_matches)} варианта")
     if not matches:
         summary = f"«{p.query}» не найден"
     elif result.ambiguous:
@@ -100,7 +141,7 @@ def find_counterparty(ctx: ToolContext, p: FindCounterpartyParams) -> ToolOutput
 # ---------- create_payment ----------
 
 class CreatePaymentParams(_Params):
-    counterparty_id: int = Field(description="id получателя из find_counterparty")
+    counterparty_id: int = Field(gt=0, description="Положительный id подтверждённого получателя из matches инструмента find_counterparty")
     amount: Decimal = Field(gt=0, le=Decimal("1000000"), description="Сумма в BYN, например 1200 или 1200.50")
     purpose: str = Field(min_length=3, max_length=210, description="Назначение платежа на русском")
     tax_period: str | None = Field(None, pattern=r"^\d{4}-(\d{2}|Q[1-4])$",
@@ -108,16 +149,26 @@ class CreatePaymentParams(_Params):
 
 
 def create_payment(ctx: ToolContext, p: CreatePaymentParams) -> ToolOutput:
-    payment = service.create_payment(
-        ctx.db, counterparty_id=p.counterparty_id, amount_minor=to_minor(p.amount), purpose=p.purpose,
-        tax_period=p.tax_period, initiated_by="agent", conversation_id=ctx.conversation_id,
-    )
+    try:
+        payment = service.create_payment(
+            ctx.db, counterparty_id=p.counterparty_id, amount_minor=to_minor(p.amount), purpose=p.purpose,
+            tax_period=p.tax_period, initiated_by="agent", conversation_id=ctx.conversation_id,
+        )
+    except InsufficientFunds as error:
+        details = error.details
+        message = service.payment_shortfall_text(
+            details["balance"], details["amount"], details.get("risk"), has_draft=False,
+        )
+        raise InsufficientFunds(message, **details) from error
     data = _payment_for_llm(ctx, payment)
-    data["next_step"] = ("Платёж НЕ исполнен. Пользователь видит карточку и сам нажмёт «Подтвердить» или «Отменить». "
-                         "Не утверждай, что деньги списаны.")
+    risk = data.get("risk")
+    summary = f"Платёж #{payment.id} на {fmt_byn(payment.amount_minor)} ждёт подтверждения"
+    data["next_step"] = "Пользователь проверит реквизиты и подпишет черновик одноразовым кодом."
+    if risk:
+        summary = service.payment_shortfall_text(data["balance_now"], data["amount"], risk, has_draft=True)
+        data["next_step"] = "Предложи варианты из risk. Если доступна частичная оплата, её можно выбрать в карточке."
     ui = ser.payment_out(ctx.db, payment, with_token=True).model_dump(mode="json")
-    return ToolOutput(data, f"Платёж #{payment.id} на {fmt_byn(payment.amount_minor)} ждёт подтверждения",
-                      ui_event={"type": "confirmation_required", "payment": ui})
+    return ToolOutput(data, summary, ui_event={"type": "confirmation_required", "payment": ui})
 
 
 # ---------- get_payment / cancel_payment ----------
@@ -222,6 +273,230 @@ def set_transaction_category(ctx: ToolContext, p: SetCategoryParams) -> ToolOutp
     return ToolOutput(data, summary, ui_event={"type": "transactions_changed"})
 
 
+# ---------- поиск конкретной операции и подготовка платежа из неё ----------
+
+
+class FindTransactionParams(_Params):
+    query: str = Field(min_length=2, max_length=120,
+                       description="Контрагент, назначение или часть текста операции, которую нужно найти")
+    date_from: date | None = Field(None, description="Начало периода, ГГГГ-ММ-ДД")
+    date_to: date | None = Field(None, description="Конец периода включительно, ГГГГ-ММ-ДД")
+    direction: Literal["in", "out"] | None = Field(None, description="in — поступление, out — списание")
+    limit: int = Field(10, ge=1, le=50, description="Сколько конкретных операций показать")
+
+
+def find_transaction(ctx: ToolContext, p: FindTransactionParams) -> ToolOutput:
+    result, _ = service.search_counterparties(ctx.db, p.query)
+    cp_ids = {m.id for m in result.matches if not result.exact or m.score == 1.0}
+    rows, _ = service.list_transactions(
+        ctx.db, limit=200, date_from=p.date_from, date_to=p.date_to, direction=p.direction,
+    )
+    needle = p.query.lower()
+    normalized = cp_search.normalize(p.query)
+    named_rows = [tx for tx in rows if normalized and cp_search.normalize(tx.counterparty_name) == normalized]
+    items = [_tx_brief(tx) for tx in named_rows[:p.limit]]
+    for tx in rows if not named_rows else ():
+        if cp_ids:
+            if tx.counterparty_id not in cp_ids:
+                continue
+        elif needle not in tx.counterparty_name.lower() and needle not in tx.purpose.lower():
+            continue
+        items.append(_tx_brief(tx))
+    items = items[:p.limit]
+    data = {
+        "query": p.query, "items": items, "returned": len(items),
+        "ambiguous": result.ambiguous, "note": result.note,
+        "next_step": ("Если пользователь просит повторить операцию, используй prepare_payment_from_transaction с её id. "
+                      "Если операций нет — предложи изменить период, контрагента или направление.") if items else
+                     ("Операции не найдены. Предложи пользователю изменить период, контрагента или направление — "
+                      "не придумывай реквизиты."),
+    }
+    return ToolOutput(data, f"Найдено операций по запросу «{p.query}»: {len(items)}")
+
+
+class PreparePaymentFromTransactionParams(_Params):
+    transaction_id: int = Field(description="id операции из find_transaction, на основе которой готовим платёж")
+    amount: Decimal | None = Field(None, gt=0, le=Decimal("1000000"),
+                                   description="Если отличается от суммы операции — новая сумма в BYN")
+    purpose: str | None = Field(None, min_length=3, max_length=210,
+                                description="Если отличается от назначения операции — новое назначение")
+
+
+def prepare_payment_from_transaction(ctx: ToolContext, p: PreparePaymentFromTransactionParams) -> ToolOutput:
+    tx = service.get_transaction(ctx.db, p.transaction_id)
+    if tx.counterparty_id is None:
+        raise ValidationFailed("У найденной операции нет контрагента — уточните получателя", transaction_id=tx.id)
+    amount_minor = to_minor(p.amount) if p.amount is not None else tx.amount_minor
+    purpose = p.purpose or tx.purpose
+    account = service.primary_account(ctx.db)
+    attrs = {
+        "COMMON_COLUMNS_CONTRAGENT": tx.counterparty_name,
+        "COMMON_COLUMNS_AMOUNT": str(from_minor(amount_minor)),
+        "PAYMENT_PURPOSE": purpose,
+        "COMMON_COLUMNS_CUSTOMER_ACCOUNT": account.number,
+        "COMMON_COLUMNS_CUSTOMER_UNP": "791006979",
+    }
+    doc = doc_service.create_document(
+        ctx.db, ctx.settings.owner_client_id, attrs, idem_key=f"agent-{uuid.uuid4().hex}", commit=False
+    )
+    payment = service.create_payment(
+        ctx.db, counterparty_id=tx.counterparty_id, amount_minor=amount_minor, purpose=purpose,
+        initiated_by="agent", conversation_id=ctx.conversation_id, document_id=doc.id, commit=False,
+    )
+    doc.payment_id = payment.id
+    doc.updated_at = clock_now()
+    ctx.db.flush()
+    data = {
+        "document": doc_service.doc_out(doc).model_dump(mode="json"),
+        "payment": _payment_for_llm(ctx, payment),
+        "source_transaction": _tx_brief(tx),
+        "next_step": ("Черновик готов. Покажи пользователю сумму, получателя и назначение. Деньги не списаны: "
+                      "пользователь сам запросит код и подпишет платёж в карточке."),
+    }
+    ui = ser.payment_out(ctx.db, payment, with_token=True).model_dump(mode="json")
+    return ToolOutput(
+        data, f"Черновик платежа #{payment.id} на {fmt_byn(amount_minor)} → {tx.counterparty_name}",
+        ui_event={"type": "confirmation_required", "payment": ui,
+                  "document": doc_service.doc_out(doc).model_dump(mode="json")},
+    )
+
+
+def clock_now():
+    from .. import clock
+    return clock.now()
+
+
+class DocumentIdParams(_Params):
+    document_id: int = Field(description="Номер документа (черновика)")
+
+
+class FillDocumentParams(_Params):
+    document_id: int
+    amount: Decimal | None = Field(None, gt=0, le=Decimal("1000000"), description="Новая сумма в BYN")
+    purpose: str | None = Field(None, min_length=3, max_length=210, description="Новое назначение платежа")
+    counterparty: str | None = Field(None, min_length=2, description="Новый получатель из справочника")
+
+
+def fill_document(ctx: ToolContext, p: FillDocumentParams) -> ToolOutput:
+    attrs: dict[str, str] = {}
+    if p.amount is not None:
+        attrs["COMMON_COLUMNS_AMOUNT"] = str(p.amount)
+    if p.purpose:
+        attrs["PAYMENT_PURPOSE"] = p.purpose
+    if p.counterparty:
+        attrs["COMMON_COLUMNS_CONTRAGENT"] = p.counterparty
+    if not attrs:
+        raise ValidationFailed("Нечего менять: укажите сумму, назначение или получателя")
+    doc = doc_service.fill_document(
+        ctx.db, ctx.settings.owner_client_id, p.document_id, attrs, idem_key=f"agent-{uuid.uuid4().hex}"
+    )
+    data = doc_service.doc_out(doc).model_dump(mode="json")
+    payment = ser.payment_out(ctx.db, service.get_payment(ctx.db, doc.payment_id), with_token=True)
+    return ToolOutput({"document": data},
+                      f"Реквизиты документа #{doc.id} обновлены",
+                      ui_event={"type": "draft_updated", "document_id": doc.id,
+                                "document": data, "payment": payment.model_dump(mode="json")})
+
+
+def get_document(ctx: ToolContext, p: DocumentIdParams) -> ToolOutput:
+    doc = doc_service.get_document(ctx.db, ctx.settings.owner_client_id, p.document_id)
+    return ToolOutput({"document": doc_service.doc_out(doc).model_dump(mode="json")},
+                      f"Документ #{doc.id}: {doc.status}")
+
+
+# ---------- прогноз и демонстрация ошибки API ----------
+
+
+class ForecastParams(_Params):
+    horizon_days: int = Field(30, ge=1, le=180, description="Горизонт прогноза в днях")
+
+
+def forecast_cash(ctx: ToolContext, p: ForecastParams) -> ToolOutput:
+    data = forecast_service.forecast(ctx.db, p.horizon_days)
+    return ToolOutput(data, f"Прогноз на {p.horizon_days} дней: {data['verdict']}")
+
+
+class DemoFailureParams(_Params):
+    reason: str = Field(default="проверка обработки ошибки", max_length=120)
+
+
+def demo_api_failure(ctx: ToolContext, p: DemoFailureParams) -> ToolOutput:
+    """Только для демо: банковский API вернул 500. Агент должен объяснить и предложить альтернативу."""
+    raise DemoApiFailure("Банковский API временно недоступен. Попробуйте позже или покажите последние операции по счёту.")
+
+
+class InvoicePeriodParams(_Params):
+    date_from: date
+    date_to: date
+
+
+class BatchParams(InvoicePeriodParams):
+    exclude: list[str] = Field(default_factory=list, max_length=20, description="Точные названия или УНП исключений")
+
+
+class SavingsParams(_Params):
+    direction: Literal["deposit", "withdraw"]
+    amount: Decimal | None = Field(None, gt=0, le=Decimal("1000000"), decimal_places=2)
+
+
+class YearReportParams(_Params):
+    year: int = Field(ge=2000, le=2100)
+
+
+def list_invoices(ctx: ToolContext, p: InvoicePeriodParams) -> ToolOutput:
+    rows = service.unpaid_invoices(ctx.db, p.date_from, p.date_to)
+    data = [ser.invoice_out(row).model_dump(mode="json") for row in rows[:20]]
+    return ToolOutput({"invoices": data, "total": len(rows), "source": "GET /bank/invoices · демо"},
+                      f"Неоплаченных счетов: {len(rows)}")
+
+
+def prepare_batch(ctx: ToolContext, p: BatchParams) -> ToolOutput:
+    payment = service.prepare_batch(ctx.db, p.date_from, p.date_to, p.exclude, ctx.conversation_id)
+    return ToolOutput(
+        _payment_for_llm(ctx, payment), f"Пакет из {len(payment.invoice_ids)} счетов на {fmt_byn(payment.amount_minor)}",
+        ui_event={"type": "confirmation_required", "payment": ser.payment_out(ctx.db, payment, with_token=True).model_dump(mode="json")},
+    )
+
+
+def prepare_savings(ctx: ToolContext, p: SavingsParams) -> ToolOutput:
+    payment = service.prepare_savings(
+        ctx.db, p.direction, to_minor(p.amount) if p.amount is not None else None, ctx.conversation_id,
+    )
+    result = _payment_for_llm(ctx, payment)
+    if p.direction == "deposit":
+        interest = to_minor(from_minor(payment.amount_minor) * Decimal("0.03") * 30 / 365)
+        result["interest_example"] = (
+            f"Демо-ставка 3% годовых: около {fmt_byn(interest)} за 30 дней. "
+            "Это оценка, начисления процентов в симуляции нет."
+        )
+    return ToolOutput(
+        result, f"Черновик перевода между своими счетами на {fmt_byn(payment.amount_minor)}",
+        ui_event={"type": "confirmation_required", "payment": ser.payment_out(ctx.db, payment, with_token=True).model_dump(mode="json")},
+    )
+
+
+def annual_report(ctx: ToolContext, p: YearReportParams) -> ToolOutput:
+    start, end = date(p.year, 1, 1), date(p.year + 1, 1, 1)
+    entries = [entry for entry in service.ledger_entries(ctx.db) if start <= entry.booked_at.date() < end]
+    docs = [doc for doc in doc_service.list_documents(ctx.db, ctx.settings.owner_client_id)
+            if start <= doc.created_at.date() < end and doc.status == "Исполнен"]
+    revenue = sum(entry.amount_minor for entry in entries if entry.category == Category.REVENUE and not entry.needs_review)
+    expenses = sum(entry.amount_minor for entry in entries
+                   if entry.category in (Category.EXPENSE, Category.BANK_FEE) and not entry.needs_review)
+    returns = sum(entry.amount_minor for entry in entries
+                  if entry.category == Category.REFUND_TO_CLIENT and not entry.needs_review)
+    return ToolOutput({
+        "year": p.year, "transactions": len(entries), "revenue_byn": float(from_minor(revenue)),
+        "business_expenses_byn": float(from_minor(expenses)), "refunds_byn": float(from_minor(returns)),
+        "business_result_byn": float(from_minor(revenue - expenses - returns)),
+        "uncategorized": sum(entry.needs_review for entry in entries),
+        "documents": [{"id": doc.id, "number": doc.number, "date": doc.created_at.date().isoformat(),
+                       "purpose": doc.attributes.get("PAYMENT_PURPOSE")} for doc in docs],
+        "source": "Mock API · история операций и исполненные документы",
+        "gap": "Оригиналы договоров в демо-данных отсутствуют. Можно перечислить исполненные платёжные документы.",
+    }, f"Отчёт за {p.year}: {len(entries)} операций, {len(docs)} документов")
+
+
 def build_registry() -> ToolRegistry:
     r = ToolRegistry()
     r.register(Tool("get_balance", "Баланс", "wallet-outline",
@@ -234,16 +509,31 @@ def build_registry() -> ToolRegistry:
     r.register(Tool("find_counterparty", "Поиск контрагента", "people-outline",
                     "Нечёткий поиск получателя по названию или УНП. Возвращает кандидатов со score, флаги exact/ambiguous "
                     "и note. Если ambiguous=true или есть похожие названия — уточни у пользователя, кого он имеет в виду. "
-                    "Если ничего не найдено — сообщи, что получатель неизвестен, и не создавай платёж.",
+                    "Если есть history_match — получатель виден в выписке, но реквизитов нет. Запроси их. "
+                    "Без подтверждённого id из matches не вызывай create_payment.",
                     FindCounterpartyParams, find_counterparty))
-    r.register(Tool("create_payment", "Создание платежа", "create-outline",
-                    "Создаёт платёж в статусе pending_confirmation. Деньги НЕ списываются: пользователь подтверждает платёж "
-                    "сам кнопкой в интерфейсе. Перед вызовом: найди получателя (find_counterparty) и проверь баланс "
-                    "(get_balance). Если средств не хватает, банк вернёт insufficient_funds — объясни пользователю. "
+    r.register(Tool("find_transaction", "Поиск операции", "search-outline",
+                     "Находит конкретную операцию по контрагенту, назначению или периоду и возвращает её id и источник. "
+                     "Используй, когда пользователь просит повторить/оплатить найденную операцию или уточнить, за что платил.",
+                     FindTransactionParams, find_transaction))
+    r.register(Tool("prepare_payment_from_transaction", "Платёж по операции", "copy-outline",
+                     "Готовит черновик документа и платежа на основе найденной операции (find_transaction). "
+                     "Реквизиты берутся из операции, пользователь всё равно подтверждает платёж сам.",
+                     PreparePaymentFromTransactionParams, prepare_payment_from_transaction))
+    r.register(Tool("create_payment", "Черновик платежа", "create-outline",
+                    "Готовит черновик платежа (status=draft). Деньги НЕ списываются: пользователь видит реквизиты, "
+                    "сам запрашивает код, вводит его и подписывает платёж в интерфейсе. Перед вызовом: найди получателя "
+                    "(find_counterparty) и проверь баланс (get_balance). Если средств не хватает, банк вернёт insufficient_funds. "
                     "Для налога передай tax_period.",
                     CreatePaymentParams, create_payment))
+    r.register(Tool("fill_document", "Правка черновика", "create-outline",
+                     "Изменяет сумму, назначение или получателя черновика документа по его id. "
+                     "Вызывай только до подписания и только по просьбе пользователя.",
+                     FillDocumentParams, fill_document))
+    r.register(Tool("get_document", "Черновик документа", "document-outline",
+                     "Возвращает статус и реквизиты документа по id (EAV-атрибуты).", DocumentIdParams, get_document))
     r.register(Tool("get_payment", "Статус платежа", "receipt-outline",
-                    "Статус платежа по номеру: pending_confirmation, executed, cancelled, failed; остаток после.",
+                    "Статус платежа по номеру: draft, awaiting_otp, executed, cancelled, failed; остаток после.",
                     PaymentIdParams, get_payment))
     r.register(Tool("cancel_payment", "Отмена платежа", "close-circle-outline",
                     "Отменяет платёж, ожидающий подтверждения. Только если пользователь явно попросил отменить.",
@@ -256,6 +546,14 @@ def build_registry() -> ToolRegistry:
                     "Ближайший неоплаченный налог: период, сумма к уплате, срок, реквизиты инспекции (tax_authority). "
                     "Используй для «оплати налог» и «сколько налога платить».",
                     NoParams, get_tax_due))
+    r.register(Tool("forecast_cash", "Финансовый прогноз", "trending-up-outline",
+                     "Прогноз остатка на горизонт: остаток и сроки налога — факты; плановые списания и средняя выручка — "
+                     "допущения. Обязательно разделяй факты и допущения в ответе и показывай формулу.",
+                     ForecastParams, forecast_cash))
+    r.register(Tool("demo_api_failure", "Демо ошибки API", "alert-circle-outline",
+                     "Только для проверки обработки сбоя: имитирует 500 от банковского API. "
+                     "Вызови, если пользователь явно просит показать поведение при ошибке.",
+                     DemoFailureParams, demo_api_failure))
     r.register(Tool("get_ledger", "Книга учёта", "book-outline",
                     "Книга доходов и расходов за период: строки с категориями, итоги доходов/расходов, доход в базе, "
                     "поступления вне базы, число операций на проверке.",
@@ -272,6 +570,19 @@ def build_registry() -> ToolRegistry:
                     "Установить категорию по ответу пользователя и (по умолчанию) запомнить правило для похожих операций. "
                     "Вызывай только после явного ответа пользователя.",
                     SetCategoryParams, set_transaction_category))
+    r.register(Tool("list_invoices", "Неоплаченные счета", "documents-outline",
+                    "Список неоплаченных входящих счетов за указанные даты, включая суммы и получателей.",
+                    InvoicePeriodParams, list_invoices))
+    r.register(Tool("prepare_batch", "Пакет счетов", "albums-outline",
+                    "Черновик пакета неоплаченных счетов за период. Передавай названия или УНП всех исключений. "
+                    "Готовит одну карточку с одной подписью, без списания.", BatchParams, prepare_batch))
+    r.register(Tool("prepare_savings", "Перевод накоплений", "wallet-outline",
+                    "Черновик перевода: deposit — с текущего на накопительный, withdraw — обратно с указанной суммой. "
+                    "При deposit без суммы рассчитывает свободный остаток. Всегда требует подпись в интерфейсе.",
+                    SavingsParams, prepare_savings))
+    r.register(Tool("annual_report", "Отчёт по операциям", "document-text-outline",
+                    "Отчёт за год для проверки банка: операции, доходы и расходы бизнеса, исполненные документы, пробелы.",
+                    YearReportParams, annual_report))
     return r
 
 

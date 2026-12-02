@@ -9,29 +9,29 @@ export function useApi<T>(loader: () => Promise<T>, deps: unknown[] = []) {
   const [error, setError] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
   const dataVersion = useChat((s) => s.dataVersion);
-  const alive = useRef(true);
+  const requestId = useRef(0);
 
   const load = useCallback(async () => {
+    const id = ++requestId.current;
     setLoading(true);
     try {
       const result = await loader();
-      if (alive.current) {
+      if (id === requestId.current) {
         setData(result);
         setError(null);
       }
     } catch (e) {
-      if (alive.current) setError(e instanceof ApiError || e instanceof Error ? e.message : 'Ошибка загрузки');
+      if (id === requestId.current) setError(e instanceof ApiError || e instanceof Error ? e.message : 'Ошибка загрузки');
     } finally {
-      if (alive.current) setLoading(false);
+      if (id === requestId.current) setLoading(false);
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, deps);
 
   useEffect(() => {
-    alive.current = true;
     void load();
     return () => {
-      alive.current = false;
+      requestId.current += 1;
     };
   }, [load, dataVersion]);
 

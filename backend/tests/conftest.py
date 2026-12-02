@@ -29,3 +29,18 @@ def db():
 def client(db):
     with TestClient(app) as c:
         yield c
+
+
+@pytest.fixture()
+def otp_sender(monkeypatch):
+    """Перехватывает отправку кода: код доступен только тесту, не API и не LLM."""
+    from app.services import notify
+
+    sent = {}
+
+    def fake_send(settings, code, payment_id, channels=None):
+        sent.update(code=code, payment_id=payment_id)
+        return [{"channel": "telegram", "recipient": "t***4321", "status": "sent"}]
+
+    monkeypatch.setattr(notify, "send_code", fake_send)
+    return sent

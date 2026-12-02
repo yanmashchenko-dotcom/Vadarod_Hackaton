@@ -12,6 +12,7 @@ from ..tools.bank_tools import REGISTRY
 from .anthropic_provider import AnthropicProvider
 from .gemini_provider import GeminiProvider
 from .llm import LLMProvider, NotConfiguredProvider
+from .openai_provider import OLLAMA_BASE_URL, OpenAIProvider
 from .loop import AgentRunner, describe_ui_event
 
 router = APIRouter(prefix="/api/agent", tags=["agent"])
@@ -37,8 +38,19 @@ class ChatRequest(BaseModel):
 def make_provider() -> LLMProvider:
     s = get_settings()
     provider = s.resolved_llm_provider
+    if provider == "ollama":
+        return OpenAIProvider("ollama", s.ollama_model, OLLAMA_BASE_URL,
+                              reasoning_effort="none", trust_env=False)
+    if provider == "compatible":
+        return OpenAIProvider(
+            s.compatible_api_key.strip(), s.compatible_model.strip(), s.compatible_base_url.strip(),
+            provider_name="Локальный сервер модели" if s.compatible_is_local else "Совместимый API модели",
+            trust_env=not s.compatible_is_local,
+        )
     if provider == "gemini":
         return GeminiProvider(s.gemini_api_key, s.gemini_model)
+    if provider == "openai":
+        return OpenAIProvider(s.openai_api_key, s.openai_model, s.openai_base_url)
     if provider != "anthropic":
         return NotConfiguredProvider()
     return AnthropicProvider(s.anthropic_api_key, s.llm_model, fallbacks=s.llm_fallbacks)

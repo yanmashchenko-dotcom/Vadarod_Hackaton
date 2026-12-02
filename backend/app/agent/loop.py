@@ -5,23 +5,32 @@
   text_delta         {text}
   tool_call          {id, name, title, icon, input}
   tool_result        {id, name, ok, summary, output, duration_ms}
-  confirmation_required {payment}   — карточка подтверждения (с токеном, только для UI)
+  confirmation_required {payment, document} — карточка черновика (с токеном, только для UI)
+  draft_updated      {document}     — агент изменил реквизиты черновика
   data_changed       {scope}        — UI стоит обновить вкладки
   error              {message, retryable}
   done               {text, steps}
 """
 import asyncio
 import json
+import re
 import uuid
 from collections.abc import AsyncIterator
 from dataclasses import dataclass, field
+from datetime import timedelta
 from typing import Any
 
 from .. import audit, clock
 from ..config import Settings
 from ..db import SessionLocal
-from ..mock_bank import service
-from ..services.money import fmt_byn
+from sqlalchemy import select
+
+from ..models import Transaction
+from ..mock_bank.search import normalize
+from ..mock_bank import serializers, service
+from ..services.money import fmt_byn, from_minor
+from ..services import payroll, tax_draft
+from ..errors import BankError
 from ..tools.registry import ToolContext, ToolRegistry
 from .llm import LLMError, LLMProvider, TextDelta, TurnComplete
 from .prompts import build_system_prompt
@@ -30,9 +39,44 @@ MAX_TOOL_OUTPUT_CHARS = 12000
 
 
 @dataclass
+class PendingRecipient:
+    amount: str
+    purpose: str
+    bank_name: str | None
+    candidates: list[tuple[int, str, str]]
+
+
+def recipient_choice(reply: str, name: str, unp: str = "") -> bool:
+    reply_words = re.findall(r"\w+", reply.casefold())
+    if reply_words == re.findall(r"\w+", name.casefold()):
+        return True
+    if unp and reply_words in ([unp], ["унп", unp]):
+        return True
+
+    words = normalize(name).split()
+    if not words:
+        return False
+    last = words[-1]
+    aliases = {normalize(name), last, last + "у", name.split()[0].casefold()}
+    if last.endswith("а"):
+        aliases.add(last[:-1] + "е")
+    return " ".join(reply_words) in aliases
+
+
+@dataclass
+class PendingSalaryRecipient:
+    employees: list[payroll.Employee]
+    amount: int | None
+
+
+@dataclass
 class Conversation:
     id: str
     messages: list[dict[str, Any]] = field(default_factory=list)
+    pending_recipient: PendingRecipient | None = None
+    pending_salary: payroll.PendingSalary | None = None
+    pending_salary_recipient: PendingSalaryRecipient | None = None
+    offered_unpaid_salaries: bool = False
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
 
 
@@ -70,6 +114,63 @@ def describe_ui_event(event: dict[str, Any]) -> str:
             f"Остаток основного счёта: {balance}. Сообщи итог коротко; при необходимости проверь через get_payment.")
 
 
+def clarify_history_recipient(db, text: str, previous: list[dict], conv: Conversation) -> str | None:
+    transfer = re.search(r"\b(переведи|перевести|перешли|отправь|скинь|оплати)\b", text, re.I)
+    previous_question = previous[-1].get("content") if previous else None
+    choosing = isinstance(previous_question, str) and previous_question.startswith("Кого ты имеешь в виду?")
+    if not transfer and not choosing:
+        return None
+
+    # Сравниваем названия организаций, а не поля «обслуживающий банк».
+    history = db.scalars(select(Transaction.counterparty_name).where(
+        Transaction.counterparty_id.is_(None)
+    ).distinct())
+    message = normalize(text)
+    for name in history:
+        words = normalize(name).split()
+        if len(words) < 2:
+            continue
+        lead = words[0]
+        if len(lead) < 4:
+            continue
+        forms = re.escape(lead[:-1]) + "[аеуыой]" if lead.endswith("а") else re.escape(lead)
+        if not re.search(r"\b" + forms + r"\b", message):
+            if not (choosing and name in previous_question and words[-1] == "банк"
+                    and re.fullmatch(r"(?:да[, ]+)?банк[уа]?", message)):
+                continue
+        candidates = [cp for cp in service.counterparties(db) if normalize(cp.name).split()[:1] == [lead]]
+        if not candidates or any(normalize(cp.name) == normalize(name) for cp in candidates):
+            continue
+        if re.search(r"\b" + forms + r"\s+" + re.escape(" ".join(words[1:])) + r"(?:у|а)?\b", message) or (
+            choosing and words[-1] == "банк" and re.fullmatch(r"банк[уа]?", message)
+        ):
+            return f"{name} есть в выписке. Для перевода нужны УНП и IBAN банка: в строках комиссии этих реквизитов нет."
+        for cp in candidates:
+            full = re.sub(r"[^\w]+", " ", cp.name.casefold()).strip()
+            literal = re.sub(r"[^\w]+", " ", text.casefold()).strip()
+            named = normalize(cp.name)
+            if (re.search(r"\b" + re.escape(full) + r"\b", literal)
+                    or (len(named.split()) > 1 and re.search(r"\b" + re.escape(named) + r"\b", message))
+                    or re.search(r"\b" + re.escape(cp.unp) + r"\b", message)):
+                return None
+        command = re.fullmatch(
+            r'(?:переведи|отправь|перешли|скинь|оплати)\s+(?:теперь\s+)?'
+            r'(\d+(?:[.,]\d{1,2})?)\s*(?:byn|бун|рублей|рубля|рубль|руб)?\s+'
+            r'(?:на\s+сч[её]т\s+)?' + forms +
+            r'(?:\s+(?:с подписью|с назначением)\s+["«]([^"»]+)["»])?[.!]?',
+            text.strip(), re.I,
+        )
+        if command:
+            conv.pending_recipient = PendingRecipient(
+                command[1].replace(",", "."), command[2] or "Перевод средств", name,
+                [(cp.id, cp.name, cp.unp) for cp in candidates],
+            )
+        options = [f"• {cp.name} — УНП {cp.unp}" for cp in candidates]
+        options.append(f"• {name} — из выписки, реквизиты для перевода отсутствуют")
+        return "Кого ты имеешь в виду? Выбери получателя по полному названию или УНП.\n" + "\n".join(options)
+    return None
+
+
 class AgentRunner:
     def __init__(self, provider: LLMProvider, registry: ToolRegistry, settings: Settings,
                  store: ConversationStore | None = None) -> None:
@@ -87,9 +188,12 @@ class AgentRunner:
     async def _run_locked(self, conv: Conversation, user_text: str) -> AsyncIterator[dict[str, Any]]:
         run_id = uuid.uuid4().hex[:12]
         yield {"type": "run_started", "run_id": run_id, "conversation_id": conv.id}
-        system = build_system_prompt(self.settings.owner_name, clock.today())
+        today = clock.today()
+        system = build_system_prompt(self.settings.owner_name, today)
         tools = self.registry.schemas()
         history_len = len(conv.messages)
+        offered_unpaid_salaries = conv.offered_unpaid_salaries
+        conv.offered_unpaid_salaries = False
         conv.messages.append({"role": "user", "content": user_text})
         steps: list[dict[str, Any]] = []
         texts: list[str] = []
@@ -98,6 +202,313 @@ class AgentRunner:
             audit.log(db, actor="user", action="agent.request", summary=user_text[:300], conversation_id=conv.id)
             db.commit()
             ctx = ToolContext(db=db, settings=self.settings, conversation_id=conv.id)
+            date_question = user_text.strip().casefold().rstrip("?! .")
+            if re.fullmatch(r"(?:какой (?:сейчас |сегодня )?год(?: сейчас)?|какая (?:сейчас |сегодня )?дата|какое сегодня число)", date_question):
+                text = f"Сегодня {today:%d.%m.%Y}."
+                conv.messages.append({"role": "assistant", "content": text})
+                yield {"type": "done", "text": text, "steps": [], "conversation_id": conv.id}
+                return
+            draft_request = re.search(
+                r"\b(?:сделай|подготовь|создай|заполни|сформируй|скачай|собери)\b.*"
+                r"(?:деклараци|отч[её]т для налоговой)", user_text, re.I,
+            )
+            if draft_request:
+                if re.search(r"\b(?:последний|прошлый|предыдущий) месяц\b", user_text, re.I):
+                    text = "Для декларации ИП укажи квартал, полугодие, девять месяцев или год. За один месяц можно подготовить выписку."
+                elif re.search(r"\bусн\b|упрощ[её]н", user_text, re.I):
+                    text = ("В Беларуси УСН применяется организациями. Для ИП на общем порядке "
+                            "скажи «Подготовь черновик декларации по подоходному налогу за 9 месяцев 2026».")
+                else:
+                    try:
+                        year, month = tax_draft.reporting_period(user_text.casefold())
+                        attachment = tax_draft.prepare(db, self.settings.owner_client_id, year, month)
+                        yield {"type": "file_ready", "file": attachment}
+                        text = (f"Готов демо-черновик декларации ИП за период 01–{month:02d}.{year}. "
+                                "Заполнил ФИО, УНП и период. На первой странице — банковские обороты для сверки. "
+                                "Налоговый расчёт, ОКЭД и инспекцию нужно заполнить по данным учёта.")
+                    except BankError as exc:
+                        text = exc.message
+                conv.messages.append({"role": "assistant", "content": text})
+                yield {"type": "done", "text": text, "steps": [], "conversation_id": conv.id}
+                return
+
+            if (re.search(r"\bвыписку\b", user_text, re.I)
+                    and re.search(r"\bза (?:последний|прошлый|предыдущий) месяц\b", user_text, re.I)
+                    and not re.search(r"\b(?:отправь|пошли|перешли)\b", user_text, re.I)):
+                previous_month = clock.today().replace(day=1) - timedelta(days=1)
+                name = "get_ledger"
+                args = {"period": previous_month.strftime("%Y-%m")}
+                title, icon = self.registry.meta(name)
+                call = {"id": uuid.uuid4().hex, "name": name, "title": title, "icon": icon, "input": args}
+                yield {"type": "tool_call", **call}
+                result = self.registry.execute(ctx, name, args)
+                step = {**call, "ok": result.ok, "summary": result.summary, "duration_ms": result.duration_ms}
+                yield {"type": "tool_result", **step, "output": result.data}
+                text = result.summary
+                if result.ok:
+                    ledger = result.data
+                    text = (
+                        f"Операции по книге учёта за {ledger['period_label']}.\n"
+                        f"• Доходы: {fmt_byn(round(ledger['income_total'] * 100))}\n"
+                        f"• Расходы: {fmt_byn(round(ledger['expense_total'] * 100))}\n"
+                        f"• Налоговая база: {fmt_byn(round(ledger['base_income'] * 100))}\n"
+                        f"• Операций на проверке: {ledger['review_count']}\n\n"
+                        "Строки операций доступны в «Как я это сделал». Полная книга за период — в разделе «Налоги»."
+                    )
+                conv.messages.append({"role": "assistant", "content": text})
+                yield {"type": "done", "text": text, "steps": [step], "conversation_id": conv.id}
+                return
+            batch = payroll.salary_batch_command(user_text)
+            if batch and not (batch["salary_before"] or batch["salary_after"] or offered_unpaid_salaries):
+                text = "Уточни, что нужно перевести. Для выплаты зарплат напиши «Переведи зарплату всем»."
+                conv.messages.append({"role": "assistant", "content": text})
+                yield {"type": "done", "text": text, "steps": [], "conversation_id": conv.id}
+                return
+            if batch:
+                conv.pending_salary = None
+                conv.pending_salary_recipient = None
+                conv.pending_recipient = None
+                exclusions = re.split(r"\s*,\s*|\s+и\s+", batch["exclusions"]) if batch["exclusions"] else []
+                try:
+                    payment = service.prepare_salary_batch(db, exclusions, conv.id)
+                    if payment is None:
+                        text = "Среди выбранных сотрудников нет тех, кому зарплату ещё не переводили за этот месяц."
+                    else:
+                        card = serializers.payment_out(db, payment, with_token=True).model_dump(mode="json")
+                        yield {"type": "confirmation_required", "payment": card}
+                        text = f"Подготовил черновик зарплат на {fmt_byn(payment.amount_minor)}. Проверь получателей в карточке."
+                        if card["risk"] and card["risk"]["shortfall"] > 0:
+                            text = ("После выплаты не хватит средств на обязательные расходы. "
+                                    f"Открыл черновик на {fmt_byn(payment.amount_minor)}. "
+                                    "В карточке виден дефицит. Можно выбрать меньше сотрудников отдельной командой.")
+                except BankError as error:
+                    db.rollback()
+                    text = error.message
+                conv.messages.append({"role": "assistant", "content": text})
+                yield {"type": "done", "text": text, "steps": [], "conversation_id": conv.id}
+                return
+            salary_command = payroll.salary_command(user_text)
+            pending_salary = conv.pending_salary
+            salary_query = " ".join(user_text.casefold().rstrip(".!? ").split())
+            salary_list = re.fullmatch(
+                r"(?:(?:покажи )?(?:список (?:сотрудников|работников)|сотрудников|работников|зарплаты)"
+                r"|(?:кто |какие )?(?:мои|у меня) (?:работники|сотрудники)"
+                r"|какие (?:у (?:меня|сотрудников|работников) )?зарплаты)", salary_query,
+            )
+            unpaid_salary = re.fullmatch(
+                r"кому (?:(?:надо|нужно|ещ[её] надо|ещ[её] нужно|осталось) (?:перевести|переводить|выплатить|платить)"
+                r"|(?:ещ[её] )?не (?:переводили|перевели|перев[её]л|выплатили|платили)) зарплату(?: в этом месяце)?",
+                salary_query,
+            )
+            cancelled_salary_recipient = False
+            pending_employee = conv.pending_salary_recipient
+            if pending_employee and not (salary_list or unpaid_salary):
+                conv.pending_salary_recipient = None
+                if salary_command is None:
+                    reply = salary_query.removeprefix("тогда ").removeprefix("выбери ")
+                    matches = [employee for employee in payroll.employees_by_name(reply)
+                               if employee in pending_employee.employees]
+                    if matches:
+                        salary_command = (reply, pending_employee.amount)
+                    elif reply in {"нет", "отмени", "отмена", "не надо"}:
+                        cancelled_salary_recipient = True
+            if salary_command or pending_salary or salary_list or unpaid_salary or cancelled_salary_recipient:
+                text = ""
+                salary: payroll.PendingSalary | None = None
+                if cancelled_salary_recipient:
+                    text = "Отменил подготовку выплаты зарплаты."
+                elif salary_command:
+                    conv.pending_recipient = None
+                    conv.pending_salary = None
+                    employee_name, amount = salary_command
+                    employees = payroll.employees_by_name(employee_name)
+                    employee = employees[0] if len(employees) == 1 else None
+                    recipient = payroll.counterparty(db, employee) if employee else None
+                    if len(employees) > 1:
+                        conv.pending_salary_recipient = PendingSalaryRecipient(employees, amount)
+                        names = " или ".join(item.name for item in employees)
+                        text = f"Кому перевести зарплату? {names}. Ответь фамилией."
+                    elif employee is None or recipient is None:
+                        text = "Не нашёл такого сотрудника. Напиши «Покажи зарплаты», чтобы увидеть список."
+                    else:
+                        usual, paid = payroll.usual_salary(db, employee, recipient.id)
+                        requested = usual if amount is None else amount
+                        if not 0 < requested <= 100_000_000:
+                            text = "Укажи сумму зарплаты от 0,01 до 1 000 000 BYN."
+                        elif requested != usual:
+                            conv.pending_salary = payroll.PendingSalary(recipient.id, employee.name, usual, requested)
+                            source = "Последняя выплаченная зарплата" if paid else "Обычная зарплата в демо"
+                            text = (f"{employee.name}. {source} — {fmt_byn(usual)}. "
+                                    f"Оставить {fmt_byn(requested)} или выбрать {fmt_byn(usual)}?")
+                        else:
+                            salary = payroll.PendingSalary(recipient.id, employee.name, usual, requested)
+                elif salary_list or unpaid_salary:
+                    rows = []
+                    status = payroll.monthly_salary_status(db, today) if unpaid_salary else {}
+                    for employee in payroll.EMPLOYEES:
+                        recipient = payroll.counterparty(db, employee)
+                        if recipient is None or status.get(recipient.id) is True:
+                            continue
+                        usual, _ = payroll.usual_salary(db, employee, recipient.id)
+                        if recipient.id in status:
+                            rows.append(f"• {employee.name} — выплачено частично")
+                        else:
+                            rows.append(f"• {employee.name} — {fmt_byn(usual)}")
+                    conv.offered_unpaid_salaries = bool(unpaid_salary)
+                    heading = f"Кому ещё нужно выплатить зарплату за {today:%m.%Y}" if unpaid_salary else "Зарплаты демосотрудников"
+                    if rows:
+                        text = heading + "\n" + "\n".join(rows)
+                    else:
+                        text = (f"Все сотрудники получили зарплату за {today:%m.%Y}."
+                                if unpaid_salary else "В демобазе нет сотрудников.")
+                elif pending_salary:
+                    choice = pending_salary.choose(user_text)
+                    if user_text.strip().casefold().rstrip(".!") in {"нет", "отмени", "отмена", "не надо"}:
+                        conv.pending_salary = None
+                        text = "Отменил подготовку выплаты зарплаты."
+                    elif choice in {pending_salary.usual, pending_salary.requested}:
+                        conv.pending_salary = None
+                        salary = payroll.PendingSalary(
+                            pending_salary.counterparty_id, pending_salary.name, pending_salary.usual, choice,
+                        )
+                    elif choice is not None or user_text.strip().casefold().rstrip(".!") in {"да", "подтверждаю"}:
+                        text = (f"Какую сумму выбрать — {fmt_byn(pending_salary.usual)}"
+                                f" или {fmt_byn(pending_salary.requested)}?")
+                    else:
+                        conv.pending_salary = None
+
+                if salary:
+                    result = self.registry.execute(ctx, "create_payment", {
+                        "counterparty_id": salary.counterparty_id, "amount": str(from_minor(salary.requested)),
+                        "purpose": payroll.SALARY_PURPOSE,
+                    })
+                    text = result.summary
+                    if result.ok and result.ui_event:
+                        yield result.ui_event
+                        if not result.data.get("risk"):
+                            text = f"Подготовил зарплату для {salary.name} на {fmt_byn(salary.requested)}. Проверь карточку и запроси код."
+                if text:
+                    conv.messages.append({"role": "assistant", "content": text})
+                    yield {"type": "done", "text": text, "steps": [], "conversation_id": conv.id}
+                    return
+            pending = conv.pending_recipient
+            if pending:
+                reply = re.sub(r"^тогда\s+", "", user_text.strip().casefold()).strip(' .«»"')
+                choices = [item for item in pending.candidates if recipient_choice(reply, item[1], item[2])]
+                bank_selected = pending.bank_name is not None and (
+                    recipient_choice(reply, pending.bank_name) or normalize(reply) == normalize(pending.bank_name)
+                )
+                if bank_selected and not choices:
+                    text = f"Для перевода в {pending.bank_name} нужны УНП и IBAN банка."
+                    conv.messages.append({"role": "assistant", "content": text})
+                    yield {"type": "done", "text": text, "steps": [], "conversation_id": conv.id}
+                    return
+                conv.pending_recipient = None
+                if len(choices) == 1 and not bank_selected:
+                    cp_id, name, _ = choices[0]
+                    result = self.registry.execute(ctx, "create_payment", {
+                        "counterparty_id": cp_id, "amount": pending.amount, "purpose": pending.purpose,
+                    })
+                    if result.ok and result.ui_event:
+                        yield result.ui_event
+                        text = (result.summary if result.data.get("risk")
+                                else f"Проверь перевод на {pending.amount} BYN для {name} в карточке подтверждения.")
+                    else:
+                        text = result.summary
+                    conv.messages.append({"role": "assistant", "content": text})
+                    yield {"type": "done", "text": text, "steps": [], "conversation_id": conv.id}
+                    return
+            savings = re.fullmatch(
+                r"(?:скинь|отправь|переведи|переложи|отложи)\s+(\d+(?:[.,]\d{1,2})?)"
+                r"\s*(?:byn|бун|рублей|рубля|рубль|руб\.?)?\s+на\s+(?:свой\s+)?"
+                r"(?:накопления|накопительный(?:\s+сч[её]т)?)",
+                user_text.strip().rstrip(".!"), re.I,
+            )
+            if savings:
+                args = {"direction": "deposit", "amount": savings[1].replace(",", ".")}
+                name = "prepare_savings"
+                title, icon = self.registry.meta(name)
+                call = {"id": uuid.uuid4().hex, "name": name, "title": title, "icon": icon, "input": args}
+                yield {"type": "tool_call", **call}
+                result = self.registry.execute(ctx, name, args)
+                step = {**call, "ok": result.ok, "summary": result.summary, "duration_ms": result.duration_ms}
+                yield {"type": "tool_result", **step, "output": result.data}
+                text = result.summary
+                if result.ok and result.ui_event:
+                    yield result.ui_event
+                    text += ". Проверь сумму и запроси код в карточке."
+                conv.messages.append({"role": "assistant", "content": text})
+                yield {"type": "done", "text": text, "steps": [step], "conversation_id": conv.id}
+                return
+            clarification = clarify_history_recipient(db, user_text, conv.messages[:-1], conv)
+            if clarification:
+                conv.messages.append({"role": "assistant", "content": clarification})
+                yield {"type": "done", "text": clarification, "steps": [], "conversation_id": conv.id}
+                return
+            verb = r"(?:переведи|перешли|отправь|скинь)\s+"
+            amount_pattern = r"(?P<amount>(?:\d{1,3}(?:[ \u00a0\u202f]\d{3})+|\d+)(?:[.,]\d{1,2})?)"
+            currency = r"(?:byn|бун|рублей|рубля|рубль|руб\.?)"
+            recipient_pattern = r"(?P<recipient>[^0-9!?]+?)"
+            purpose_pattern = r"(?:\s+(?P<purpose>за\s+.+))?"
+            command = user_text.strip().rstrip(".!")
+            payment_command = re.fullmatch(
+                verb + amount_pattern + rf"\s+(?:{currency}\s+)?" + recipient_pattern + purpose_pattern,
+                command, re.I,
+            ) or re.fullmatch(
+                verb + recipient_pattern + r"\s+" + amount_pattern + rf"(?:\s*{currency})?" + purpose_pattern,
+                command, re.I,
+            )
+            if payment_command:
+                recipient = re.sub(r"^на\s+сч[её]т\s+", "", payment_command["recipient"].strip(), flags=re.I)
+                amount = re.sub(r"\s+", "", payment_command["amount"]).replace(",", ".")
+                purpose = payment_command["purpose"] or "Перевод средств"
+                lookup = self.registry.execute(ctx, "find_counterparty", {"query": recipient})
+                # Для кратких названий вроде «Ромашке» проверяем также именительный падеж.
+                if (not lookup.data.get("exact") and not lookup.data.get("ambiguous")
+                        and not lookup.data.get("history_match") and re.search(r"ке$", recipient, re.I)):
+                    alternate = self.registry.execute(ctx, "find_counterparty", {"query": recipient[:-1] + "а"})
+                    if alternate.data.get("exact") or alternate.data.get("ambiguous"):
+                        lookup = alternate
+                candidates = lookup.data.get("matches", [])
+                if lookup.data.get("exact") and not lookup.data.get("ambiguous") and candidates:
+                    result = self.registry.execute(ctx, "create_payment", {
+                        "counterparty_id": candidates[0]["id"], "amount": amount, "purpose": purpose,
+                    })
+                    text = result.summary
+                    if result.ok and result.ui_event:
+                        yield result.ui_event
+                        if not result.data.get("risk"):
+                            text += ". Проверь реквизиты в карточке."
+                elif candidates:
+                    conv.pending_recipient = PendingRecipient(
+                        amount, purpose, None, [(item["id"], item["name"], item["unp"]) for item in candidates],
+                    )
+                    options = "\n".join(f"• {item['name']} — УНП {item['unp']}" for item in candidates)
+                    text = f"Уточни получателя для перевода. Укажи полное название или УНП.\n{options}"
+                else:
+                    text = lookup.summary + ". Укажи полное название или УНП получателя."
+                conv.messages.append({"role": "assistant", "content": text})
+                yield {"type": "done", "text": text, "steps": [], "conversation_id": conv.id}
+                return
+            lookup = re.fullmatch(
+                r'(?:найди(?:те)?\s+|покажи(?:те)?\s+)?реквизиты\s+(.{2,120})',
+                user_text.strip().rstrip('?.!'), re.IGNORECASE,
+            )
+            if lookup:
+                name = "find_counterparty"
+                args = {"query": lookup[1]}
+                result = self.registry.execute(ctx, name, args)
+                if history := result.data.get("history_match"):
+                    title, icon = self.registry.meta(name)
+                    call = {"id": uuid.uuid4().hex, "name": name, "title": title, "icon": icon, "input": args}
+                    step = {**call, "ok": result.ok, "summary": result.summary, "duration_ms": result.duration_ms}
+                    text = (f"{history['name']} есть в выписке. В этих операциях отсутствуют платёжные реквизиты "
+                            "получателя. Для нового перевода пришлите его УНП и IBAN.")
+                    conv.messages.append({"role": "assistant", "content": text})
+                    yield {"type": "tool_call", **call}
+                    yield {"type": "tool_result", **step, "output": result.data}
+                    yield {"type": "done", "text": text, "steps": [step], "conversation_id": conv.id}
+                    return
             try:
                 for _ in range(self.settings.llm_max_steps):
                     turn: TurnComplete | None = None
@@ -122,7 +533,8 @@ class AgentRunner:
                         break
 
                     results = []
-                    for call in turn.tool_calls:
+                    # Поиск должен завершиться до черновика, даже если модель запросила их одним пакетом.
+                    for call in sorted(turn.tool_calls, key=lambda call: call.name == "create_payment"):
                         title, icon = self.registry.meta(call.name)
                         yield {"type": "tool_call", "id": call.id, "name": call.name, "title": title, "icon": icon,
                                "input": call.input}
@@ -131,8 +543,18 @@ class AgentRunner:
                                 "ok": res.ok, "summary": res.summary, "duration_ms": res.duration_ms}
                         steps.append(step)
                         yield {"type": "tool_result", **step, "output": res.data}
+                        if call.name == "find_counterparty" and res.data.get("ambiguous"):
+                            options = "\n".join(
+                                f"• {item['name']} — УНП {item['unp']}"
+                                for item in res.data["matches"]
+                            )
+                            text = f"Кому перевести? Укажи полное название или УНП получателя.\n{options}"
+                            # Не оставляем в истории незавершённый пакет вызовов модели.
+                            conv.messages[-1] = {"role": "assistant", "content": text}
+                            yield {"type": "done", "text": text, "steps": steps, "conversation_id": conv.id}
+                            return
                         if res.ui_event:
-                            if res.ui_event["type"] == "confirmation_required":
+                            if res.ui_event["type"] in {"confirmation_required", "draft_updated"}:
                                 yield res.ui_event
                             else:
                                 yield {"type": "data_changed", "scope": res.ui_event["type"]}

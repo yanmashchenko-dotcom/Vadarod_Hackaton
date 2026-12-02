@@ -1,5 +1,5 @@
 /**
- * Дизайн-токены Vadarod. Палитра — из design/palette.jpg, стиль — сайт хакатона.
+ * Дизайн-токены RISK. Палитра — из design/palette.jpg, стиль — сайт хакатона.
  * Одни и те же токены на iOS, Android и вебе.
  */
 export const palette = {

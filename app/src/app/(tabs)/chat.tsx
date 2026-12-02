@@ -1,19 +1,18 @@
 import { Ionicons } from '@expo/vector-icons';
+import { router } from 'expo-router';
 import { useEffect, useRef, useState, type ComponentRef } from 'react';
 import { KeyboardAvoidingView, Modal, Platform, Pressable, ScrollView, StyleSheet, Text, View } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
 import { api } from '../../api/client';
-import { AgentSteps } from '../../components/AgentSteps';
+import { Button } from '../../components/Button';
 import { Composer } from '../../components/Composer';
 import { GlowBackground } from '../../components/GlowBackground';
 import { Greeting } from '../../components/Greeting';
 import { SectionLabel } from '../../components/Labels';
 import { MessageItem } from '../../components/MessageItem';
 import { PaymentConfirm } from '../../components/PaymentConfirm';
-import { StarLogo } from '../../components/StarLogo';
 import { DEMO_PROMPTS } from '../../lib/demo';
-import type { AssistantMessage } from '../../lib/steps';
 import { useApi } from '../../lib/useApi';
 import { useLayout } from '../../lib/useLayout';
 import { useChat } from '../../store/chat';
@@ -22,8 +21,13 @@ import { colors, fonts, radii, spacing, typography } from '../../theme';
 export default function ChatScreen() {
   const { wide } = useLayout();
   const insets = useSafeAreaInsets();
-  const { messages, busy, send, selectedMessageId, selectMessage, confirmation, confirmPayment, cancelPayment, dismissConfirmation, reset } = useChat();
+  const {
+    messages, busy, send, confirmation, document, choosePartial, refreshPaymentRisk, history, historyReady, historyUnavailable, openChat,
+    requestCode, setOtp, confirmPayment, cancelPayment, dismissConfirmation, reset,
+  } = useChat();
   const meta = useApi(() => api.meta(), []);
+  const [historyOpen, setHistoryOpen] = useState(false);
+  const [composerVersion, setComposerVersion] = useState(0);
   const [suggestOpen, setSuggestOpen] = useState(false);
   const [hint, setHint] = useState<string | null>(null);
   const scrollRef = useRef<ComponentRef<typeof ScrollView>>(null);
@@ -41,18 +45,25 @@ export default function ChatScreen() {
 
   const ownerName = meta.data?.owner_name ?? '';
   const disclaimer = meta.data?.disclaimer ?? 'Расчёт — подсказка, не юридическая консультация.';
-  const assistants = messages.filter((m): m is AssistantMessage => m.role === 'assistant');
-  const selected = assistants.find((m) => m.id === selectedMessageId) ?? assistants[assistants.length - 1];
   const lastUserText = [...messages].reverse().find((m) => m.role === 'user')?.text;
+
+  const activeChatId = messages.find((message) => message.role === 'user')?.id;
+  const canSwitch = historyReady && !busy && confirmation.phase !== 'submitting';
+  const switchChat = (id?: string) => {
+    if (!canSwitch) return;
+    if (id) openChat(id);
+    else reset();
+    setComposerVersion((version) => version + 1);
+    setHint(null);
+    setHistoryOpen(false);
+  };
 
   const chatColumn = (
     <View style={[styles.chatColumn, wide && { maxWidth: 780 }]}>
-      {!wide && (
-        <View style={[styles.topBar, { paddingTop: insets.top + 6 }]}>
-          <IconBtn icon="menu-outline" label="Меню: новый диалог" onPress={() => { reset(); setHint('Начат новый диалог'); }} />
-          <IconBtn icon="person-circle-outline" label={`Профиль: ${ownerName || 'ИП'}`} onPress={() => setHint(ownerName ? `ИП ${ownerName}` : 'Профиль ИП')} />
-        </View>
-      )}
+      <View style={[styles.topBar, { paddingTop: insets.top + 6 }]}>
+        <IconBtn icon="menu-outline" label="История чатов" onPress={() => setHistoryOpen(true)} />
+        <IconBtn icon="person-circle-outline" label="Личный кабинет" onPress={() => router.push('/profile')} />
+      </View>
 
       {meta.error && (
         <Pressable style={styles.banner} onPress={meta.reload} accessibilityRole="alert">
@@ -63,7 +74,7 @@ export default function ChatScreen() {
       {meta.data && !meta.data.llm_configured && (
         <View style={styles.bannerWarn}>
           <Ionicons name="key-outline" size={16} color={colors.warning} />
-          <Text style={[typography.small, { color: colors.text, flex: 1 }]}>LLM не настроен: добавьте GEMINI_API_KEY или ANTHROPIC_API_KEY в backend/.env.</Text>
+          <Text style={[typography.small, { color: colors.text, flex: 1 }]}>RISK не видит настроенную модель. Проверьте конфигурацию backend.</Text>
         </View>
       )}
 
@@ -84,9 +95,6 @@ export default function ChatScreen() {
             <MessageItem
               key={m.id}
               message={m}
-              stepsInline={!wide}
-              selected={m.id === selected?.id}
-              onSelect={() => selectMessage(m.id)}
               onRetry={lastUserText ? () => send(lastUserText) : undefined}
             />
           ))}
@@ -94,12 +102,13 @@ export default function ChatScreen() {
       )}
 
       <View style={[styles.composerWrap, { paddingBottom: wide ? spacing.lg : spacing.sm }]}>
-        {hint && <Text style={styles.hint} accessibilityLiveRegion="polite">{hint}</Text>}
+        {hint ? <Text style={styles.hint} accessibilityLiveRegion="polite">{hint}</Text> : null}
         <Composer
-          busy={busy}
+          key={composerVersion}
+          busy={busy || !historyReady}
           onSend={send}
           onPlus={() => setSuggestOpen(true)}
-          onMic={() => setHint('Голосовой ввод пока недоступен — напишите запрос текстом')}
+          onMic={setHint}
         />
         <Text style={styles.disclaimer}>{disclaimer}</Text>
       </View>
@@ -110,39 +119,7 @@ export default function ChatScreen() {
     <View style={styles.root}>
       <GlowBackground />
       <KeyboardAvoidingView style={{ flex: 1 }} behavior={Platform.OS === 'ios' ? 'padding' : undefined}>
-        {wide ? (
-          <View style={styles.wideRow}>
-            <View style={{ flex: 1, alignItems: 'center' }}>{chatColumn}</View>
-            <View style={styles.sidePanel}>
-              <View style={styles.sideHead}>
-                <SectionLabel>Шаги агента</SectionLabel>
-                {messages.length > 0 && (
-                  <Pressable onPress={reset} accessibilityRole="button" accessibilityLabel="Новый диалог" style={styles.newChat}>
-                    <Ionicons name="add" size={16} color={colors.textMuted} />
-                    <Text style={styles.newChatText}>Новый диалог</Text>
-                  </Pressable>
-                )}
-              </View>
-              <Text style={styles.sideHint}>Какие инструменты вызваны, с какими параметрами и что вернулось. Нажмите на шаг, чтобы раскрыть.</Text>
-              <ScrollView contentContainerStyle={{ paddingBottom: 24 }}>
-                {selected ? (
-                  <>
-                    <ChainCap icon="chatbubble-ellipses-outline" label="Запрос" />
-                    <AgentSteps steps={selected.steps} />
-                    <ChainCap icon={selected.status === 'error' ? 'alert-circle-outline' : 'checkmark-done-outline'} label={selected.status === 'streaming' ? 'Агент работает…' : selected.status === 'error' ? 'Ошибка' : 'Ответ'} last />
-                  </>
-                ) : (
-                  <View style={styles.sideEmpty}>
-                    <StarLogo size={26} />
-                    <Text style={[typography.small, { color: colors.textMuted, textAlign: 'center' }]}>Здесь появится цепочка действий агента: Запрос → инструменты → Подтверждение.</Text>
-                  </View>
-                )}
-              </ScrollView>
-            </View>
-          </View>
-        ) : (
-          chatColumn
-        )}
+        <View style={styles.chatFrame}>{chatColumn}</View>
       </KeyboardAvoidingView>
 
       <Modal transparent visible={suggestOpen} animationType="fade" onRequestClose={() => setSuggestOpen(false)}>
@@ -159,17 +136,49 @@ export default function ChatScreen() {
         </Pressable>
       </Modal>
 
-      <PaymentConfirm state={confirmation} onConfirm={confirmPayment} onCancel={cancelPayment} onClose={dismissConfirmation} />
-    </View>
-  );
-}
+      <Modal transparent visible={historyOpen} animationType="fade" onRequestClose={() => setHistoryOpen(false)}>
+        <View style={styles.historyOverlay}>
+          <Pressable style={StyleSheet.absoluteFill} onPress={() => setHistoryOpen(false)} accessibilityRole="button" accessibilityLabel="Закрыть панель" />
+          <View
+            accessibilityViewIsModal
+            style={[styles.historyPanel, { paddingTop: insets.top + spacing.md, paddingBottom: Math.max(insets.bottom, spacing.md) }]}
+          >
+            <View style={styles.panelHeader}>
+              <Text style={styles.panelTitle} accessibilityRole="header">История чатов</Text>
+              <IconBtn icon="close-outline" label="Закрыть" onPress={() => setHistoryOpen(false)} />
+            </View>
+            <Button label="Новый чат" icon="add-outline" disabled={!canSwitch} onPress={() => switchChat()} />
+            {historyUnavailable && <Text style={styles.secondary}>Не удалось сохранить или загрузить локальную историю.</Text>}
+            <ScrollView style={styles.historyList} keyboardShouldPersistTaps="handled">
+              {history.map((item) => (
+                <Pressable
+                  key={item.id}
+                  style={[styles.historyItem, item.id === activeChatId && styles.activeHistoryItem]}
+                  onPress={() => switchChat(item.id)}
+                  disabled={!canSwitch}
+                  accessibilityRole="button"
+                  accessibilityState={{ selected: item.id === activeChatId, disabled: !canSwitch }}
+                >
+                  <Text style={styles.panelText} numberOfLines={2}>{item.title}</Text>
+                </Pressable>
+              ))}
+              {historyReady && history.length === 0 && <Text style={styles.secondary}>История пока пуста</Text>}
+            </ScrollView>
+          </View>
+        </View>
+      </Modal>
 
-function ChainCap({ icon, label, last }: { icon: keyof typeof Ionicons.glyphMap; label: string; last?: boolean }) {
-  return (
-    <View style={[styles.cap, last && { marginTop: 0 }]}>
-      <View style={styles.capIcon}><Ionicons name={icon} size={16} color={colors.petalRouge} /></View>
-      <Text style={styles.capText}>{label}</Text>
-      {!last && <View style={styles.capLine} />}
+      <PaymentConfirm
+        state={confirmation}
+        document={document}
+        onRequestCode={requestCode}
+        onChoosePartial={choosePartial}
+        onRefreshRisk={refreshPaymentRisk}
+        onOtpChange={setOtp}
+        onConfirm={confirmPayment}
+        onCancel={cancelPayment}
+        onClose={dismissConfirmation}
+      />
     </View>
   );
 }
@@ -184,9 +193,9 @@ function IconBtn({ icon, label, onPress }: { icon: keyof typeof Ionicons.glyphMa
 
 const styles = StyleSheet.create({
   root: { flex: 1, backgroundColor: colors.bg },
-  wideRow: { flex: 1, flexDirection: 'row' },
+  chatFrame: { flex: 1, alignItems: 'center' },
   chatColumn: { flex: 1, width: '100%' },
-  topBar: { flexDirection: 'row', justifyContent: 'space-between', paddingHorizontal: spacing.md, paddingBottom: 4 },
+  topBar: { flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', paddingHorizontal: spacing.md, paddingBottom: 4 },
   iconBtn: { width: 40, height: 40, alignItems: 'center', justifyContent: 'center', borderRadius: 20 },
   empty: { flex: 1, justifyContent: 'center', alignItems: 'center', gap: 28, paddingHorizontal: spacing.md },
   chips: { flexDirection: 'row', flexWrap: 'wrap', justifyContent: 'center', gap: 8, maxWidth: 560 },
@@ -198,17 +207,16 @@ const styles = StyleSheet.create({
   hint: { ...typography.small, color: colors.petalRouge, textAlign: 'center' },
   banner: { flexDirection: 'row', gap: 8, alignItems: 'center', marginHorizontal: spacing.md, marginTop: 8, padding: 12, borderRadius: radii.md, borderWidth: 1, borderColor: colors.danger, backgroundColor: 'rgba(255,62,65,0.08)' },
   bannerWarn: { flexDirection: 'row', gap: 8, alignItems: 'center', marginHorizontal: spacing.md, marginTop: 8, padding: 10, borderRadius: radii.md, borderWidth: 1, borderColor: 'rgba(255,179,92,0.5)' },
-  sidePanel: { width: 380, borderLeftWidth: 1, borderLeftColor: colors.border, backgroundColor: 'rgba(14, 11, 18, 0.6)', padding: spacing.lg, gap: 10 },
-  sideHead: { flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center' },
-  sideHint: { ...typography.small, color: colors.textFaint, marginBottom: 6 },
-  sideEmpty: { alignItems: 'center', gap: 12, paddingTop: 40, paddingHorizontal: 12 },
-  newChat: { flexDirection: 'row', alignItems: 'center', gap: 4, paddingHorizontal: 10, paddingVertical: 6, borderRadius: radii.pill, borderWidth: 1, borderColor: colors.border },
-  newChatText: { fontFamily: fonts.semibold, fontSize: 12, color: colors.textMuted },
-  cap: { flexDirection: 'row', alignItems: 'center', gap: 12, marginBottom: 0 },
-  capIcon: { width: 34, height: 34, borderRadius: 17, alignItems: 'center', justifyContent: 'center', borderWidth: 1, borderColor: colors.petalRouge, backgroundColor: 'rgba(223,54,124,0.12)' },
-  capText: { fontFamily: fonts.bold, fontSize: 13, color: colors.text },
-  capLine: { position: 'absolute', left: 16.5, top: 34, width: 1, height: 14, backgroundColor: 'rgba(255,112,153,0.35)' },
   sheetBackdrop: { flex: 1, justifyContent: 'flex-end', backgroundColor: 'rgba(8,5,10,0.7)' },
   suggestSheet: { backgroundColor: colors.bg, borderTopLeftRadius: radii.lg, borderTopRightRadius: radii.lg, padding: spacing.lg, gap: 6, borderTopWidth: 1, borderColor: colors.borderStrong, width: '100%', maxWidth: 640, alignSelf: 'center' },
+  historyOverlay: { flex: 1, backgroundColor: 'rgba(8,5,10,0.7)' },
+  historyPanel: { width: '84%', maxWidth: 360, height: '100%', backgroundColor: colors.bg, borderWidth: 1, borderColor: colors.borderStrong, borderTopRightRadius: radii.lg, borderBottomRightRadius: radii.lg, padding: spacing.md, gap: 12 },
+  panelHeader: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between' },
+  panelTitle: { ...typography.title, color: colors.text, flexShrink: 1 },
+  panelText: { ...typography.body, color: colors.text },
+  secondary: { ...typography.small, color: colors.textMuted },
+  historyList: { flex: 1 },
+  historyItem: { minHeight: 48, justifyContent: 'center', padding: 10, borderRadius: radii.md, marginBottom: 4 },
+  activeHistoryItem: { backgroundColor: colors.surfaceRaised },
   suggestItem: { flexDirection: 'row', alignItems: 'center', gap: 10, paddingVertical: 12, borderBottomWidth: 1, borderBottomColor: colors.border },
 });
