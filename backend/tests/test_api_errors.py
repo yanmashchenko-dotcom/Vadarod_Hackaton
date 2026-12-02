@@ -11,7 +11,8 @@ def test_non_positive_amount_422(client):
 
 
 def test_unknown_payment_404(client):
-    assert client.post("/bank/payments/777/confirm", json={"token": "whatever-123"}).status_code == 404
+    assert client.post("/bank/payments/777/confirm",
+                       json={"token": "whatever-123", "otp": "123456"}).status_code == 404
 
 
 def test_bad_period_422(client):
@@ -46,5 +47,6 @@ def test_manual_category_change_with_rule_reclassifies(client):
 
 def test_seed_shape(client):
     page = client.get("/bank/transactions", params={"limit": 200}).json()
-    assert 40 <= page["total"] <= 60
-    assert len(client.get("/bank/counterparties").json()) in range(6, 9)
+    assert page["total"] >= 40
+    # 8 дополнительных контрагентов для классификации + 15 из материалов хакатона
+    assert len(client.get("/bank/counterparties").json()) == 23

@@ -1,4 +1,5 @@
 """Точка входа FastAPI. Запуск: uvicorn app.main:app --host 0.0.0.0 --port 8000"""
+import uuid
 from contextlib import asynccontextmanager
 
 from fastapi import Depends, FastAPI, Query, Request
@@ -10,9 +11,10 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from .config import get_settings
-from .db import Base, SessionLocal, engine, get_db
+from .db import Base, SessionLocal, engine, get_db, migrate
 from .errors import BankError
 from .agent.router import router as agent_router
+from .mock_bank.documents import router as documents_router
 from .mock_bank.router import router as bank_router
 from .models import AuditEvent
 from .schemas import AuditEventOut
@@ -24,6 +26,7 @@ from .services.tax_config import TAX_CONFIG
 @asynccontextmanager
 async def lifespan(_: FastAPI):
     Base.metadata.create_all(engine)
+    migrate()
     with SessionLocal() as db:
         seed(db)
     yield
@@ -31,7 +34,7 @@ async def lifespan(_: FastAPI):
 
 def create_app() -> FastAPI:
     settings = get_settings()
-    app = FastAPI(title="Vadarod — AI-агент бизнес-банка ИП", version="0.1.0", lifespan=lifespan)
+    app = FastAPI(title="RISK — AI-агент бизнес-банка ИП", version="0.1.0", lifespan=lifespan)
 
     origins = settings.cors_origin_list
     app.add_middleware(
@@ -41,6 +44,15 @@ def create_app() -> FastAPI:
         allow_methods=["*"],
         allow_headers=["*"],
     )
+
+    @app.middleware("http")
+    async def request_id(request: Request, call_next):
+        """Имитация X-Request-ID банка: сквозной ID виден в ответе и в логах."""
+        rid = request.headers.get("x-request-id") or uuid.uuid4().hex
+        request.state.request_id = rid
+        response = await call_next(request)
+        response.headers["X-Request-ID"] = rid
+        return response
 
     @app.exception_handler(BankError)
     async def bank_error_handler(_: Request, exc: BankError) -> JSONResponse:
@@ -55,6 +67,7 @@ def create_app() -> FastAPI:
         )
 
     app.include_router(bank_router)
+    app.include_router(documents_router)
     app.include_router(agent_router)
 
     @app.get("/api/health", tags=["meta"])
@@ -65,7 +78,9 @@ def create_app() -> FastAPI:
     def meta() -> dict:
         return {
             "owner_name": settings.owner_name,
+            "owner_client_id": settings.owner_client_id,
             "currency": "BYN",
+            "otp_channels": settings.configured_otp_channels,
             "disclaimer": DISCLAIMER,
             "tax": {"regime": TAX_CONFIG.regime, "regime_title": TAX_CONFIG.regime_title,
                     "rate_percent": str((TAX_CONFIG.rate * 100).normalize()), "period": TAX_CONFIG.period},
@@ -73,8 +88,18 @@ def create_app() -> FastAPI:
         }
 
     @app.get("/api/audit", response_model=list[AuditEventOut], tags=["audit"])
-    def audit_log(limit: int = Query(100, ge=1, le=500), db: Session = Depends(get_db)) -> list[AuditEvent]:
-        return list(db.scalars(select(AuditEvent).order_by(AuditEvent.id.desc()).limit(limit)))
+    def audit_log(
+        limit: int = Query(100, ge=1, le=500),
+        requests_only: bool = False,
+        db: Session = Depends(get_db),
+    ) -> list[AuditEvent]:
+        statement = select(AuditEvent)
+        if requests_only:
+            statement = statement.where(
+                AuditEvent.action == "agent.request",
+                ~AuditEvent.summary.startswith("[Событие интерфейса]"),
+            )
+        return list(db.scalars(statement.order_by(AuditEvent.id.desc()).limit(limit)))
 
     return app
 

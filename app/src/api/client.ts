@@ -1,7 +1,8 @@
 /** Типизированный клиент REST API backend. Секретов в клиенте нет. */
 import { API_URL, assertApiConfigured } from './config';
 import type {
-  AuditEvent, Balance, Category, LedgerOut, Meta, Payment, TaxSummary, Transaction, TransactionPage,
+  AuditEvent, Balance, Category, ForecastOut, LedgerOut, Meta, OtpSent, Payment, PaymentWithToken, TaxReserveSuggestion, TaxSummary, Transaction,
+  TransactionPage,
 } from './types';
 
 export class ApiError extends Error {
@@ -53,26 +54,58 @@ const qs = (params: Record<string, string | number | boolean | undefined | null>
   return parts.length ? `?${parts.join('&')}` : '';
 };
 
+type TransactionFilters = { direction?: 'in' | 'out'; needs_review?: boolean };
+
+async function transactions(params: TransactionFilters & { limit?: number; offset?: number } = {}) {
+  return request<TransactionPage>(`/bank/transactions${qs({ limit: 100, ...params })}`);
+}
+
+async function transactionHistory(filters: TransactionFilters): Promise<Transaction[]> {
+  const limit = 200;
+  const first = await transactions({ ...filters, limit });
+  const items = [...first.items];
+
+  while (items.length < first.total) {
+    const page = await transactions({ ...filters, limit, offset: items.length });
+    if (page.items.length === 0) break;
+    items.push(...page.items);
+  }
+  return items;
+}
+
 export const api = {
   meta: () => request<Meta>('/api/meta'),
   balance: () => request<Balance>('/bank/account'),
-  transactions: (p: { limit?: number; direction?: 'in' | 'out'; needs_review?: boolean } = {}) =>
-    request<TransactionPage>(`/bank/transactions${qs({ limit: p.limit ?? 100, ...p })}`),
+  transactions,
+  transactionHistory,
   categories: () => request<Category[]>('/bank/categories'),
   setCategory: (id: number, body: { category: string; remember: boolean; remember_by?: 'counterparty' | 'keyword'; keyword?: string }) =>
     request<{ transaction: Transaction; rule_created: boolean; reclassified_ids: number[] }>(
       `/bank/transactions/${id}/category`,
       { method: 'PATCH', body: JSON.stringify(body) },
     ),
-  confirmPayment: (id: number, token: string, conversationId?: string | null) =>
-    request<Payment>(`/bank/payments/${id}/confirm${qs({ conversation_id: conversationId })}`, {
+  taxReserve: () => request<TaxReserveSuggestion[]>('/bank/tax-reserve'),
+  prepareReserve: (transactionId: number) =>
+    request<PaymentWithToken>(`/bank/tax-reserve/${transactionId}/draft`, { method: 'POST' }),
+  payment: (id: number) => request<Payment>(`/bank/payments/${id}`),
+  choosePartial: (id: number, token: string, conversationId?: string | null) =>
+    request<PaymentWithToken>(`/bank/payments/${id}/partial${qs({ conversation_id: conversationId })}`, {
       method: 'POST',
       body: JSON.stringify({ token }),
+    }),
+  sendPaymentCode: (id: number, conversationId?: string | null) =>
+    request<OtpSent>(`/bank/payments/${id}/send-code${qs({ conversation_id: conversationId })}`, { method: 'POST' }),
+  confirmPayment: (id: number, token: string, otp: string, conversationId?: string | null) =>
+    request<Payment>(`/bank/payments/${id}/confirm${qs({ conversation_id: conversationId })}`, {
+      method: 'POST',
+      body: JSON.stringify({ token, otp }),
     }),
   cancelPayment: (id: number, conversationId?: string | null) =>
     request<Payment>(`/bank/payments/${id}/cancel${qs({ conversation_id: conversationId })}`, { method: 'POST' }),
   taxDue: () => request<TaxSummary>('/bank/taxes/due'),
   taxSummary: (period: string) => request<TaxSummary>(`/bank/taxes/summary${qs({ period })}`),
   ledger: (period: string) => request<LedgerOut>(`/bank/ledger${qs({ period })}`),
-  audit: (limit = 200) => request<AuditEvent[]>(`/api/audit${qs({ limit })}`),
+  forecast: (horizonDays = 30) => request<ForecastOut>(`/bank/forecast${qs({ horizon_days: horizonDays })}`),
+  audit: (limit = 200, requestsOnly?: boolean) =>
+    request<AuditEvent[]>(`/api/audit${qs({ limit, requests_only: requestsOnly })}`),
 };

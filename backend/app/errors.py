@@ -25,6 +25,11 @@ class InsufficientFunds(BankError):
     code = "insufficient_funds"
 
 
+class CashGap(BankError):
+    status_code = 409
+    code = "cash_gap"
+
+
 class InvalidState(BankError):
     status_code = 409
     code = "invalid_state"
@@ -35,6 +40,18 @@ class InvalidToken(BankError):
     code = "invalid_confirmation_token"
 
 
+class Unauthorized(BankError):
+    status_code = 401
+    code = "unauthorized"
+
+
 class ValidationFailed(BankError):
     status_code = 422
     code = "validation_failed"
+
+
+class DemoApiFailure(BankError):
+    """Управляемая ошибка 500 для демонстрации обработки сбоев банковского API."""
+
+    status_code = 500
+    code = "bank_api_unavailable"

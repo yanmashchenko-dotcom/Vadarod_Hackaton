@@ -130,11 +130,15 @@ def classify(tx: TxFacts, user_rules: list[UserRule] | None = None) -> Classific
             return _result(Category.SUPPLIER_REFUND, "входящий возврат от контрагента")
         return _result(Category.REFUND_TO_CLIENT, "исходящий возврат покупателю")
 
-    # 5. Обычные поступления и расходы.
+    # 5. Явно отмеченные личные покупки и обычные расходы.
+    if tx.direction == "out" and _has(p, "личная покупка", "личные расходы", "для личных нужд"):
+        return _result(Category.PERSONAL_WITHDRAWAL, "покупка явно отмечена как личная")
     if tx.direction == "in" and tx.counterparty_kind == "client" and _has(
         p, "оплата", "услуг", "договор", "счет", "работ", "акт", "предоплата"
     ):
         return _result(Category.REVENUE, f"оплата от клиента «{tx.counterparty_name}» по назначению «{tx.purpose}»")
+    if tx.direction == "out" and tx.counterparty_kind == "employee" and _has(p, "заработная плата"):
+        return _result(Category.EXPENSE, "выплата зарплаты сотруднику")
     if tx.direction == "out" and tx.counterparty_kind == "supplier":
         return _result(Category.EXPENSE, f"оплата поставщику «{tx.counterparty_name}»")
 

@@ -34,6 +34,15 @@ describe('applyEvent: шаги агента', () => {
     expect(msg.status).toBe('done');
   });
 
+  it('показывает итоговый вопрос, даже если его не было в потоковом тексте', () => {
+    const question = 'Кому перевести — ООО «Ромашка» или ООО «Ромашка-Плюс»?';
+    const { msg } = run([
+      { type: 'text_delta', text: 'Проверяю получателя…' },
+      { type: 'done', text: question, conversation_id: 'c1', steps: [] },
+    ]);
+    expect(msg.text).toBe(question);
+  });
+
   it('помечает ошибку инструмента и показывает текущий шаг', () => {
     let { msg } = run([{ type: 'tool_call', id: 't1', name: 'create_payment', title: 'Платёж', icon: 'x', input: {} }]);
     expect(currentStep(msg)?.id).toBe('t1');
@@ -64,6 +73,11 @@ describe('splitExplanation', () => {
     const r = splitExplanation('На счёте **1 200 BYN**.\n\nЧто я сделал и почему:\n• вызвал get_balance\n- данные из банка');
     expect(r.answer).toBe('На счёте **1 200 BYN**.');
     expect(r.explanation).toEqual(['вызвал get_balance', 'данные из банка']);
+  });
+  it('сохраняет видимый текст, если модель начала с заголовка объяснения', () => {
+    expect(splitExplanation('Что я сделал и почему:\n• Всё хорошо! А у тебя?')).toEqual({
+      answer: 'Всё хорошо! А у тебя?', explanation: [],
+    });
   });
   it('без маркера — весь текст ответ', () => {
     expect(splitExplanation('Привет')).toEqual({ answer: 'Привет', explanation: [] });

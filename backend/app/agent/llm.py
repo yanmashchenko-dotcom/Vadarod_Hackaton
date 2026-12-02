@@ -53,5 +53,5 @@ class NotConfiguredProvider:
     """Заглушка, если ключ не задан: агент честно сообщает, что LLM не настроен."""
 
     async def stream_turn(self, system, messages, tools) -> AsyncIterator[StreamEvent]:
-        raise LLMError("LLM не настроен: добавьте GEMINI_API_KEY или ANTHROPIC_API_KEY в backend/.env и перезапустите сервер.")
+        raise LLMError("Модель не настроена. Проверьте LLM_PROVIDER и параметры выбранного провайдера в backend/.env (например, OLLAMA_MODEL, COMPATIBLE_BASE_URL, OPENAI_API_KEY, ANTHROPIC_API_KEY или GEMINI_API_KEY). Затем перезапустите backend.")
         yield  # pragma: no cover  — делает функцию асинхронным генератором

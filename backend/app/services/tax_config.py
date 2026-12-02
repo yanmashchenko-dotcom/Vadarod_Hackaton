@@ -11,10 +11,10 @@ from decimal import Decimal
 class TaxConfig:
     regime: str = "УСН"
     regime_title: str = "Упрощённая система налогообложения (с выручки)"
-    rate: Decimal = Decimal("0.06")  # TODO: проверить по актуальным правилам для ИП в РБ
-    period: str = "month"  # month | quarter. TODO: проверить по актуальным правилам для ИП в РБ
-    declaration_day: int = 20  # TODO: проверить по актуальным правилам для ИП в РБ
-    payment_day: int = 22  # TODO: проверить по актуальным правилам для ИП в РБ
+    rate: Decimal = Decimal("0.06")
+    period: str = "month"  # month | quarter
+    declaration_day: int = 20
+    payment_day: int = 22
     tax_authority_unp: str = "100000017"
 
 

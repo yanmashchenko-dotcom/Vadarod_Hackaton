@@ -1,6 +1,4 @@
-"""Правило подтверждения: создание не списывает деньги, списание — только с токеном."""
-
-
+"""Правило подтверждения: черновик не списывает деньги, списание — только OTP + токен UI."""
 def balance(client):
     return client.get("/bank/account").json()["primary"]["balance"]
 
@@ -16,28 +14,66 @@ def create(client, amount="1200.00"):
     return r.json()
 
 
-def test_create_payment_is_pending_and_does_not_debit(client):
+def request_code(client, payment, otp_sender):
+    r = client.post(f"/bank/payments/{payment['id']}/send-code")
+    assert r.status_code == 200, r.text
+    body = r.json()
+    assert body["status"] == "awaiting_otp"
+    assert body["channels"] == ["telegram"]
+    assert "code" not in body and otp_sender["code"] not in str(body)
+    return body
+
+
+def confirm(client, payment, otp_sender):
+    return client.post(f"/bank/payments/{payment['id']}/confirm",
+                       json={"token": payment["confirm_token"], "otp": otp_sender["code"]})
+
+
+def test_create_payment_is_draft_and_does_not_debit(client):
     before = balance(client)
     p = create(client)
-    assert p["status"] == "pending_confirmation"
+    assert p["status"] == "draft"
     assert p["balance_after"] == round(before - 1200, 2)
     assert balance(client) == before
 
 
-def test_confirm_requires_valid_token(client):
+def test_confirm_requires_sent_code(client, otp_sender):
     before = balance(client)
     p = create(client)
-    r = client.post(f"/bank/payments/{p['id']}/confirm", json={"token": "wrong-token-123"})
+    r = client.post(f"/bank/payments/{p['id']}/confirm",
+                    json={"token": p["confirm_token"], "otp": "123456"})
+    assert r.status_code == 409
+    assert "код" in r.json()["error"]["message"].lower()
+    assert balance(client) == before
+
+
+def test_wrong_otp_does_not_debit_and_counts_attempts(client, otp_sender):
+    before = balance(client)
+    p = create(client)
+    request_code(client, p, otp_sender)
+    r = client.post(f"/bank/payments/{p['id']}/confirm",
+                    json={"token": p["confirm_token"], "otp": "000000" if otp_sender["code"] != "000000" else "111111"})
     assert r.status_code == 403
     assert r.json()["error"]["code"] == "invalid_confirmation_token"
     assert balance(client) == before
-    assert client.get(f"/bank/payments/{p['id']}").json()["status"] == "pending_confirmation"
+    assert client.get(f"/bank/payments/{p['id']}").json()["status"] == "awaiting_otp"
 
 
-def test_confirm_debits_once_and_records_transaction(client):
+def test_confirm_requires_valid_token(client, otp_sender):
     before = balance(client)
     p = create(client)
-    r = client.post(f"/bank/payments/{p['id']}/confirm", json={"token": p["confirm_token"]})
+    request_code(client, p, otp_sender)
+    r = client.post(f"/bank/payments/{p['id']}/confirm", json={"token": "wrong-token-123", "otp": otp_sender["code"]})
+    assert r.status_code == 403
+    assert r.json()["error"]["code"] == "invalid_confirmation_token"
+    assert balance(client) == before
+
+
+def test_confirm_debits_once_and_records_transaction(client, otp_sender):
+    before = balance(client)
+    p = create(client)
+    request_code(client, p, otp_sender)
+    r = confirm(client, p, otp_sender)
     assert r.status_code == 200, r.text
     body = r.json()
     assert body["status"] == "executed"
@@ -45,17 +81,36 @@ def test_confirm_debits_once_and_records_transaction(client):
     assert balance(client) == round(before - 1200, 2)
     tx = client.get(f"/bank/transactions/{body['transaction_id']}").json()
     assert tx["category"] == "expense" and tx["direction"] == "out"
-    # повтор с тем же токеном — отказ, повторного списания нет
-    again = client.post(f"/bank/payments/{p['id']}/confirm", json={"token": p["confirm_token"]})
-    assert again.status_code == 409
+    # повтор с тем же токеном и тем же кодом — отказ, повторного списания нет
+    assert confirm(client, p, otp_sender).status_code == 409
     assert balance(client) == round(before - 1200, 2)
 
 
-def test_cancel_then_confirm_is_rejected(client):
+def test_executed_payment_keeps_its_balances_after_later_payments(client, otp_sender):
+    before = balance(client)
+    first = create(client)
+    request_code(client, first, otp_sender)
+    confirmed = confirm(client, first, otp_sender)
+    assert confirmed.status_code == 200
+    after = balance(client)
+    assert confirmed.json()["balance_before"] == before
+    assert confirmed.json()["balance_after"] == after
+
+    later = create(client, "100.00")
+    request_code(client, later, otp_sender)
+    assert confirm(client, later, otp_sender).status_code == 200
+
+    history = client.get(f"/bank/payments/{first['id']}").json()
+    assert history["balance_before"] == before
+    assert history["balance_after"] == after
+    assert history["balance_now"] == balance(client) != after
+
+
+def test_cancel_then_confirm_is_rejected(client, otp_sender):
     p = create(client)
+    request_code(client, p, otp_sender)
     assert client.post(f"/bank/payments/{p['id']}/cancel").json()["status"] == "cancelled"
-    r = client.post(f"/bank/payments/{p['id']}/confirm", json={"token": p["confirm_token"]})
-    assert r.status_code == 409
+    assert confirm(client, p, otp_sender).status_code == 409
 
 
 def test_insufficient_funds_on_create(client):
@@ -67,18 +122,25 @@ def test_insufficient_funds_on_create(client):
     assert err["details"]["shortfall"] > 0
 
 
-def test_insufficient_funds_on_confirm(client):
-    bal = balance(client)
-    p1 = create(client, amount=f"{bal - 10:.2f}")
-    p2 = create(client, amount="100.00")
-    assert client.post(f"/bank/payments/{p1['id']}/confirm", json={"token": p1["confirm_token"]}).status_code == 200
-    r = client.post(f"/bank/payments/{p2['id']}/confirm", json={"token": p2["confirm_token"]})
-    assert r.status_code == 409
-    assert client.get(f"/bank/payments/{p2['id']}").json()["status"] == "failed"
+def test_insufficient_funds_on_confirm(client, db, otp_sender):
+    from app.mock_bank.service import primary_account
+
+    payment = create(client, amount="100.00")
+    request_code(client, payment, otp_sender)
+    primary_account(db).balance_minor = 1000
+    db.commit()
+
+    rejected = confirm(client, payment, otp_sender)
+    assert rejected.status_code == 409
+    assert rejected.json()["error"]["code"] == "insufficient_funds"
+    assert client.get(f"/bank/payments/{payment['id']}").json()["status"] == "failed"
+    assert balance(client) == 10
 
 
-def test_audit_records_payment_lifecycle(client):
+def test_audit_records_payment_lifecycle(client, otp_sender):
     p = create(client)
-    client.post(f"/bank/payments/{p['id']}/confirm", json={"token": p["confirm_token"]})
+    request_code(client, p, otp_sender)
+    assert confirm(client, p, otp_sender).status_code == 200
     actions = [a["action"] for a in client.get("/api/audit").json()]
-    assert "payment.created" in actions and "payment.confirmed" in actions
+    assert "payment.draft_created" in actions and "payment.confirmed" in actions
+    assert "payment.otp_sent" in actions and "payment.code_requested" in actions

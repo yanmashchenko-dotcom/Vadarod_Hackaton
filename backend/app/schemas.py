@@ -1,5 +1,5 @@
 """Pydantic-схемы API. Суммы наружу — в BYN (число с 2 знаками)."""
-from datetime import datetime
+from datetime import date, datetime
 from decimal import Decimal
 from typing import Literal
 
@@ -62,6 +62,7 @@ class TransactionOut(BaseModel):
     needs_review: bool
     tax_effect: int
     tax_period: str | None
+    source: str
 
 
 class TransactionPage(BaseModel):
@@ -77,20 +78,84 @@ class PaymentCreate(BaseModel):
     account_id: int | None = None
 
 
+class PaymentRisk(BaseModel):
+    horizon_days: int
+    planned_outflows: float
+    tax_due: float
+    tax_reserved: float
+    safe_amount: float
+    shortfall: float
+    can_pay_now: float
+    partial_available: bool = False
+    remaining: float
+    deferred_date: date | None = None
+    explanation: str
+
+
+class DecisionReceipt(BaseModel):
+    payment_id: int
+    transaction_id: int
+    transaction_ids: list[int] = Field(default_factory=list)
+    amount: float
+    counterparty: str
+    purpose: str
+    request: str
+    steps: list[str]
+    reason: str
+    executed_at: datetime
+
+
+class TaxReserveSuggestion(BaseModel):
+    transaction_id: int
+    date: datetime
+    counterparty: str
+    income: float
+    amount: float
+    rate_percent: str
+
+
+class InvoiceOut(BaseModel):
+    id: int
+    number: str
+    date: datetime
+    counterparty: CounterpartyOut
+    amount: float
+    purpose: str
+
+
+class SalaryItemOut(BaseModel):
+    counterparty: CounterpartyOut
+    amount: float
+
+
+class CounterpartyCheck(BaseModel):
+    status: Literal["high", "unknown", "none_found"]
+    warning: str
+    source: str
+
+
 class PaymentOut(BaseModel):
     id: int
-    status: Literal["pending_confirmation", "executed", "cancelled", "failed"]
+    status: Literal["draft", "awaiting_otp", "pending_confirmation", "executed", "cancelled", "failed"]
     amount: float
     purpose: str
     tax_period: str | None
     counterparty: CounterpartyOut
     account_id: int
     balance_now: float
+    balance_before: float | None = None
     balance_after: float
     created_at: datetime
     decided_at: datetime | None
     failure_reason: str | None
     transaction_id: int | None = None
+    risk: PaymentRisk | None = None
+    deferred_amount: float = 0
+    deferred_date: date | None = None
+    receipt: DecisionReceipt | None = None
+    invoices: list[InvoiceOut] = Field(default_factory=list)
+    salary_items: list[SalaryItemOut] = Field(default_factory=list)
+    counterparty_checks: list[CounterpartyCheck] = Field(default_factory=list)
 
 
 class PaymentCreatedOut(PaymentOut):
@@ -99,8 +164,21 @@ class PaymentCreatedOut(PaymentOut):
     confirm_token: str
 
 
-class ConfirmIn(BaseModel):
+class OtpSentOut(BaseModel):
+    payment_id: int
+    status: str
+    channels: list[str]
+    """Маскированные получатели. Сам код в ответе отсутствует."""
+    recipients: list[str]
+    expires_in_seconds: int
+
+
+class DraftToken(BaseModel):
     token: str = Field(min_length=8)
+
+
+class ConfirmIn(DraftToken):
+    otp: str = Field(min_length=6, max_length=6, pattern=r"^\d{6}$", description="Код из письма или Telegram")
 
 
 class CategoryUpdate(BaseModel):
@@ -187,3 +265,46 @@ class CategoryOut(BaseModel):
     direction: str
     tax_effect: int
     base_note: str
+
+
+class DocumentOut(BaseModel):
+    id: int
+    client_id: int
+    docType: str
+    status: Literal["Черновик", "Принят банком", "Исполнен", "Отклонен"]
+    number: str
+    attributes: dict[str, str]
+    payment_id: int | None = None
+    created_at: datetime
+    updated_at: datetime
+
+
+class DocumentCreateIn(BaseModel):
+    docType: str = Field(default="PAYDOCBY", pattern=r"^PAYDOCBY$")
+    attributes: dict[str, str] = Field(default_factory=dict)
+
+
+class DocumentPatchIn(BaseModel):
+    attributes: dict[str, str] = Field(min_length=1)
+
+
+class DocumentSignIn(BaseModel):
+    signType: Literal["OTP_SMS"] = "OTP_SMS"
+    signature: str = Field(min_length=6, max_length=6, pattern=r"^\d{6}$", description="Код из письма или Telegram")
+
+
+class ForecastOut(BaseModel):
+    balance: float
+    horizon_days: int
+    as_of: str
+    planned_outflows: list[dict]
+    planned_total: float
+    tax_due: float
+    expected_inflow: float
+    expected_inflows: list[dict] = Field(default_factory=list)
+    projected_balance: float
+    verdict: str
+    facts: list[str]
+    assumptions: list[str]
+    gaps: list[str]
+    formula: str

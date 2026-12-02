@@ -6,8 +6,10 @@ from fastapi import APIRouter, Depends, Query
 from sqlalchemy.orm import Session
 
 from ..db import get_db
+from ..errors import DemoApiFailure
 from ..schemas import (
     BalanceOut,
+    ForecastOut,
     CategoryOut,
     CategoryUpdate,
     CategoryUpdateOut,
@@ -15,14 +17,19 @@ from ..schemas import (
     CounterpartyMatch,
     CounterpartyOut,
     CounterpartySearchOut,
+    DraftToken,
+    InvoiceOut,
     LedgerOut,
+    OtpSentOut,
     PaymentCreate,
     PaymentCreatedOut,
     PaymentOut,
+    TaxReserveSuggestion,
     TaxSummaryOut,
     TransactionOut,
     TransactionPage,
 )
+from ..services import forecast as forecast_service
 from ..services.classification import CATEGORIES
 from ..services.money import to_minor
 from . import serializers as ser
@@ -97,7 +104,7 @@ def get_counterparties(q: str | None = None, db: Session = Depends(get_db)):
 
 
 @router.post("/payments", response_model=PaymentCreatedOut, status_code=201,
-             summary="Создать платёж (статус pending_confirmation, без списания)")
+             summary="Подготовить черновик платежа (деньги не списываются)")
 def create_payment(body: PaymentCreate, db: Session = Depends(get_db)) -> PaymentCreatedOut:
     p = service.create_payment(
         db, counterparty_id=body.counterparty_id, amount_minor=to_minor(body.amount), purpose=body.purpose,
@@ -111,15 +118,44 @@ def get_payment(payment_id: int, db: Session = Depends(get_db)) -> PaymentOut:
     return ser.payment_out(db, service.get_payment(db, payment_id))
 
 
-@router.post("/payments/{payment_id}/confirm", response_model=PaymentOut, summary="Подтвердить и исполнить платёж")
+@router.post("/payments/{payment_id}/send-code", response_model=OtpSentOut,
+             summary="Отправить код подтверждения в Telegram/на почту (код не возвращается)")
+def send_payment_code(payment_id: int, conversation_id: str | None = None,
+                      db: Session = Depends(get_db)) -> OtpSentOut:
+    return OtpSentOut(**service.send_payment_code(db, payment_id, conversation_id))
+
+
+@router.post("/payments/{payment_id}/confirm", response_model=PaymentOut, summary="Подписать кодом и исполнить платёж")
 def confirm_payment(payment_id: int, body: ConfirmIn, conversation_id: str | None = None,
                     db: Session = Depends(get_db)) -> PaymentOut:
-    return ser.payment_out(db, service.confirm_payment(db, payment_id, body.token, conversation_id))
+    return ser.payment_out(db, service.confirm_payment(db, payment_id, body.token, body.otp, conversation_id))
 
 
-@router.post("/payments/{payment_id}/cancel", response_model=PaymentOut, summary="Отменить платёж")
+@router.post("/payments/{payment_id}/cancel", response_model=PaymentOut, summary="Отменить черновик платежа")
 def cancel_payment(payment_id: int, conversation_id: str | None = None, db: Session = Depends(get_db)) -> PaymentOut:
     return ser.payment_out(db, service.cancel_payment(db, payment_id, actor="user", conversation_id=conversation_id))
+
+
+@router.post("/payments/{payment_id}/partial", response_model=PaymentCreatedOut)
+def choose_partial(payment_id: int, body: DraftToken, conversation_id: str | None = None,
+                   db: Session = Depends(get_db)) -> PaymentCreatedOut:
+    return ser.payment_out(db, service.prepare_partial_payment(db, payment_id, body.token, conversation_id),
+                           with_token=True)
+
+
+@router.get("/invoices", response_model=list[InvoiceOut])
+def invoices(date_from: date, date_to: date, db: Session = Depends(get_db)) -> list[InvoiceOut]:
+    return [ser.invoice_out(row) for row in service.unpaid_invoices(db, date_from, date_to)]
+
+
+@router.get("/tax-reserve", response_model=list[TaxReserveSuggestion])
+def tax_reserve_suggestions(db: Session = Depends(get_db)) -> list[dict]:
+    return service.tax_reserve_suggestions(db)
+
+
+@router.post("/tax-reserve/{transaction_id}/draft", response_model=PaymentCreatedOut)
+def tax_reserve_draft(transaction_id: int, db: Session = Depends(get_db)) -> PaymentCreatedOut:
+    return ser.payment_out(db, service.prepare_tax_reserve(db, transaction_id), with_token=True)
 
 
 @router.get("/taxes/due", response_model=TaxSummaryOut, summary="Ближайший налог к уплате")
@@ -135,3 +171,15 @@ def get_tax_summary(period: str = Query(..., examples=["2026-11", "2026-Q4"]), d
 @router.get("/ledger", response_model=LedgerOut, summary="Книга доходов и расходов")
 def get_ledger(period: str = Query(..., examples=["2026-11"]), db: Session = Depends(get_db)) -> LedgerOut:
     return ser.ledger_out(service.ledger(db, period))
+
+
+@router.get("/forecast", response_model=ForecastOut, summary="Финансовый прогноз на горизонт")
+def get_forecast(horizon_days: int = Query(30, ge=1, le=180), db: Session = Depends(get_db)) -> ForecastOut:
+    return ForecastOut(**forecast_service.forecast(db, horizon_days))
+
+
+@router.get("/demo/fail", summary="Демо: банковский API вернул 500")
+def demo_fail() -> dict:
+    raise DemoApiFailure(
+        "Банковский API временно недоступен. Попробуйте позже или посмотрите последние операции по счёту."
+    )

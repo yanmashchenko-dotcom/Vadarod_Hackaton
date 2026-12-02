@@ -11,7 +11,8 @@ def normalize(name: str) -> str:
     s = re.sub(r"[«»\"'“”„]", " ", s)
     s = re.sub(LEGAL_FORMS, " ", s)
     s = re.sub(r"[-–—_.,]", " ", s)
-    return re.sub(r"\s+", " ", s).strip()
+    s = re.sub(r"\s+", " ", s).strip()
+    return re.sub(r" банка$", " банк", s)
 
 
 def similarity(query: str, name: str) -> float:

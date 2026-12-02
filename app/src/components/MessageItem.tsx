@@ -5,21 +5,19 @@ import { Pressable, StyleSheet, Text, View } from 'react-native';
 
 import { currentStep, splitExplanation, type ChatMessage } from '../lib/steps';
 import { colors, radii, typography } from '../theme';
+import { AttachmentButton } from './AttachmentButton';
 import { AgentSteps } from './AgentSteps';
 import { Button } from './Button';
+import { DecisionReceiptCard } from './DecisionReceiptCard';
 import { RichText } from './RichText';
 import { StarLogo } from './StarLogo';
 
 interface Props {
   message: ChatMessage;
-  /** На широком экране шаги показывает боковая панель — внутри сообщения только счётчик */
-  stepsInline: boolean;
-  selected?: boolean;
-  onSelect?: () => void;
   onRetry?: () => void;
 }
 
-export function MessageItem({ message, stepsInline, selected, onSelect, onRetry }: Props) {
+export function MessageItem({ message, onRetry }: Props) {
   const [showSteps, setShowSteps] = useState(false);
 
   if (message.role === 'user') {
@@ -38,7 +36,7 @@ export function MessageItem({ message, stepsInline, selected, onSelect, onRetry 
 
   return (
     <View style={styles.assistant}>
-      <View style={styles.avatar}><StarLogo size={18} pulse={streaming} /></View>
+      <View style={styles.avatar}><StarLogo size={21} pulse={streaming} risk /></View>
       <View style={styles.assistantBody}>
         {streaming && !answer && (
           <Text style={styles.thinking} accessibilityLiveRegion="polite">
@@ -46,18 +44,11 @@ export function MessageItem({ message, stepsInline, selected, onSelect, onRetry 
           </Text>
         )}
         {!!answer && <RichText text={answer} />}
-
-        {explanation.length > 0 && (
-          <View style={styles.explain} accessibilityLabel="Что я сделал и почему">
-            <Text style={styles.explainLabel}>ЧТО Я СДЕЛАЛ И ПОЧЕМУ</Text>
-            {explanation.map((line, i) => (
-              <View key={i} style={styles.explainRow}>
-                <View style={styles.explainDot} />
-                <Text style={[typography.small, { color: colors.textMuted, flex: 1 }]}>{line}</Text>
-              </View>
-            ))}
-          </View>
+        {!answer && message.status === 'done' && !message.receipt && !message.paymentId && !message.attachment && (
+          <Text style={[typography.body, { color: colors.text }]}>Не удалось получить текст ответа. Повтори вопрос.</Text>
         )}
+        {message.receipt && <DecisionReceiptCard receipt={message.receipt} />}
+        {message.status !== 'streaming' && message.attachment && <AttachmentButton file={message.attachment} />}
 
         {message.error && (
           <View style={styles.error} accessibilityRole="alert">
@@ -67,22 +58,33 @@ export function MessageItem({ message, stepsInline, selected, onSelect, onRetry 
           </View>
         )}
 
-        {message.steps.length > 0 && (
+        {(message.steps.length > 0 || explanation.length > 0) && (
           <Pressable
-            onPress={() => (stepsInline ? setShowSteps((v) => !v) : onSelect?.())}
-            style={[styles.stepsToggle, selected && !stepsInline && styles.stepsToggleActive]}
+            onPress={() => setShowSteps((v) => !v)}
+            style={styles.stepsToggle}
             accessibilityRole="button"
-            accessibilityLabel={`Шаги агента: ${message.steps.length}`}
-            accessibilityState={{ expanded: stepsInline ? showSteps : selected }}
+            accessibilityLabel="Как я это сделал"
+            accessibilityState={{ expanded: showSteps }}
           >
             <Ionicons name="git-network-outline" size={14} color={colors.petalRouge} />
-            <Text style={styles.stepsToggleText}>{`ШАГИ АГЕНТА · ${message.steps.length}`}</Text>
-            {stepsInline && <Ionicons name={showSteps ? 'chevron-up' : 'chevron-down'} size={14} color={colors.petalRouge} />}
+            <Text style={styles.stepsToggleText}>Как я это сделал</Text>
+            <Ionicons name={showSteps ? 'chevron-up' : 'chevron-down'} size={14} color={colors.petalRouge} />
           </Pressable>
         )}
-        {stepsInline && showSteps && (
+        {showSteps && (
           <View style={styles.inlineSteps}>
-            <AgentSteps steps={message.steps} compact />
+            {explanation.length > 0 && (
+                <View style={styles.explain} accessibilityLabel="Что я сделал и почему">
+                  <Text style={styles.explainLabel}>ЧТО Я СДЕЛАЛ И ПОЧЕМУ</Text>
+                  {explanation.map((line, i) => (
+                    <View key={i} style={styles.explainRow}>
+                      <View style={styles.explainDot} />
+                      <Text style={[typography.small, { color: colors.textMuted, flex: 1 }]}>{line}</Text>
+                    </View>
+                  ))}
+                </View>
+              )}
+            {message.steps.length > 0 && <AgentSteps steps={message.steps} compact />}
           </View>
         )}
       </View>
@@ -115,8 +117,7 @@ const styles = StyleSheet.create({
     flexDirection: 'row', alignItems: 'center', gap: 6, alignSelf: 'flex-start', paddingHorizontal: 10, paddingVertical: 6,
     borderRadius: radii.pill, borderWidth: 1, borderColor: colors.border,
   },
-  stepsToggleActive: { borderColor: colors.petalRouge, backgroundColor: 'rgba(223,54,124,0.12)' },
   stepsToggleText: { ...typography.label, fontSize: 10, color: colors.petalRouge },
-  inlineSteps: { padding: 12, borderRadius: radii.md, backgroundColor: 'rgba(14, 11, 18, 0.7)', borderWidth: 1, borderColor: colors.border },
+  inlineSteps: { gap: 10, padding: 12, borderRadius: radii.md, backgroundColor: 'rgba(14, 11, 18, 0.7)', borderWidth: 1, borderColor: colors.border },
 });
 

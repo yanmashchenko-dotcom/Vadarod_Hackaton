@@ -1,5 +1,5 @@
 /** Чистые функции состояния чата: применение событий агента к сообщению, разбор объяснения. */
-import type { AgentEvent, PaymentWithToken } from '../api/types';
+import type { AgentEvent, BankDocument, ChatAttachment, DecisionReceipt, PaymentWithToken } from '../api/types';
 
 export const EXPLAIN_MARKER = 'Что я сделал и почему:';
 
@@ -25,6 +25,8 @@ export interface AssistantMessage {
   status: 'streaming' | 'done' | 'error';
   error?: { message: string; retryable: boolean };
   paymentId?: number;
+  receipt?: DecisionReceipt;
+  attachment?: ChatAttachment;
 }
 
 export interface UserMessage {
@@ -39,6 +41,7 @@ export interface ApplyResult {
   message: AssistantMessage;
   conversationId?: string;
   confirmation?: PaymentWithToken;
+  document?: BankDocument;
   dataChanged?: boolean;
 }
 
@@ -50,7 +53,6 @@ export function applyEvent(msg: AssistantMessage, ev: AgentEvent): ApplyResult {
       return { message: { ...msg, text: msg.text + ev.text } };
     case 'tool_call': {
       const step: AgentStep = { id: ev.id, name: ev.name, title: ev.title, icon: ev.icon, input: ev.input, status: 'running' };
-      // Разделяем текст разных ходов агента пустой строкой
       const text = msg.text && !msg.text.endsWith('\n') ? `${msg.text}\n\n` : msg.text;
       return { message: { ...msg, text, steps: [...msg.steps, step] } };
     }
@@ -66,13 +68,17 @@ export function applyEvent(msg: AssistantMessage, ev: AgentEvent): ApplyResult {
         },
       };
     case 'confirmation_required':
-      return { message: { ...msg, paymentId: ev.payment.id }, confirmation: ev.payment, dataChanged: true };
+      return { message: { ...msg, paymentId: ev.payment.id }, confirmation: ev.payment, document: ev.document, dataChanged: true };
+    case 'draft_updated':
+      return { message: msg, document: ev.document, confirmation: ev.payment, dataChanged: true };
+    case 'file_ready':
+      return { message: { ...msg, attachment: ev.file } };
     case 'data_changed':
       return { message: msg, dataChanged: true };
     case 'error':
       return { message: { ...msg, status: 'error', error: { message: ev.message, retryable: ev.retryable } } };
     case 'done':
-      return { message: { ...msg, status: msg.status === 'error' ? 'error' : 'done' }, conversationId: ev.conversation_id, dataChanged: msg.steps.length > 0 };
+      return { message: { ...msg, text: ev.text || msg.text, status: msg.status === 'error' ? 'error' : 'done' }, conversationId: ev.conversation_id, dataChanged: msg.steps.length > 0 };
     default:
       return { message: msg };
   }
@@ -88,6 +94,7 @@ export function splitExplanation(text: string): { answer: string; explanation: s
     .split('\n')
     .map((l) => l.replace(/^\s*(?:[•\-*]|\d+[.)])\s*/, '').trim())
     .filter(Boolean);
+  if (!answer) return { answer: explanation.join('\n'), explanation: [] };
   return { answer, explanation };
 }
 
