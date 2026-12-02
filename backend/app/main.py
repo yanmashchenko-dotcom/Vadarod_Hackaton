@@ -24,6 +24,7 @@ from .mock_bank.router import router as bank_router
 from .models import AuditEvent
 from .schemas import AuditEventOut
 from .seed import seed
+from .services.dictation import router as dictation_router
 from .services.tax import DISCLAIMER
 from .services.tax_config import TAX_CONFIG
 
@@ -94,6 +95,7 @@ def create_app(web_dist: Path | None = None) -> FastAPI:
     app.include_router(bank_router)
     app.include_router(documents_router)
     app.include_router(agent_router)
+    app.include_router(dictation_router)
 
     @app.get("/api/health", tags=["meta"])
     def health() -> dict:

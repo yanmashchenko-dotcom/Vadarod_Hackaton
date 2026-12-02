@@ -2,6 +2,7 @@ import { act, type ReactNode } from 'react';
 
 import { Composer } from '../src/components/Composer';
 
+jest.mock('../src/lib/useNativeDictation', () => ({ useNativeDictation: () => null }));
 jest.mock('@expo/vector-icons', () => ({ Ionicons: () => null }));
 jest.mock('react-native', () => {
   const React = require('react');

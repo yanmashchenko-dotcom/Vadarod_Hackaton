@@ -1,7 +1,8 @@
 import { Ionicons } from '@expo/vector-icons';
 import { useEffect, useRef, useState, type ComponentRef } from 'react';
-import { Platform, Pressable, StyleSheet, TextInput, View } from 'react-native';
+import { Keyboard, Platform, Pressable, StyleSheet, TextInput, View } from 'react-native';
 
+import { useNativeDictation } from '../lib/useNativeDictation';
 import { colors, fonts, radii } from '../theme';
 
 interface Dictation {
@@ -37,7 +38,13 @@ export function Composer({ onSend, onPlus, onMic, busy }: Props) {
   const recognition = useRef<Dictation | null>(null);
   const installing = useRef(false);
   const useBrowserService = useRef(false);
-  const [listening, setListening] = useState(false);
+  const [webListening, setListening] = useState(false);
+  const nativeDictation = useNativeDictation(
+    (spoken) => setText((previous) => previous.trim() ? `${previous.trim()} ${spoken}` : spoken),
+    onMic,
+  );
+  const listening = nativeDictation?.listening ?? webListening;
+  const transcribing = nativeDictation?.working ?? false;
 
   useEffect(() => () => {
     const active = recognition.current;
@@ -52,12 +59,13 @@ export function Composer({ onSend, onPlus, onMic, busy }: Props) {
       recognition.current.stop();
       return;
     }
-    if (busy) return;
-    if (Platform.OS !== 'web') {
-      inputRef.current?.focus();
-      onMic('Нажми микрофон на клавиатуре, чтобы продиктовать сообщение.');
+    if (nativeDictation) {
+      if (busy && !nativeDictation.listening) return;
+      Keyboard.dismiss();
+      await nativeDictation.toggle();
       return;
     }
+    if (busy) return;
 
     const browser = globalThis as typeof globalThis & {
       SpeechRecognition?: LocalRecognition;
@@ -150,7 +158,7 @@ export function Composer({ onSend, onPlus, onMic, busy }: Props) {
     }
   };
 
-  const canSend = text.trim().length > 0 && !busy && !listening;
+  const canSend = text.trim().length > 0 && !busy && !listening && !transcribing;
   const submit = () => {
     if (!canSend) return;
     onSend(text);
@@ -170,7 +178,7 @@ export function Composer({ onSend, onPlus, onMic, busy }: Props) {
         returnKeyType="send"
         submitBehavior="submit"
         multiline={false}
-        editable={!busy && !listening}
+        editable={!busy && !listening && !transcribing}
         accessibilityLabel="Сообщение агенту"
       />
       <IconButton

@@ -31,11 +31,12 @@ from ..models import Transaction
 from ..mock_bank.search import normalize
 from ..mock_bank import serializers, service
 from ..services.money import fmt_byn, from_minor, to_minor
-from ..services import payroll, supplier_risk, tax_draft
+from ..services import payroll, supplier_risk
 from ..errors import BankError
 from ..integration.factory import get_provider
 from ..tools.bank_tools import CreatePaymentParams
 from ..tools.registry import ToolContext, ToolRegistry, ToolResult
+from .intent import classify_intent
 from .llm import LLMError, LLMProvider, TextDelta, TurnComplete
 from .prompts import build_system_prompt
 
@@ -195,11 +196,12 @@ def clarify_history_recipient(db, text: str, previous: list[dict], conv: Convers
 
 class AgentRunner:
     def __init__(self, provider: LLMProvider, registry: ToolRegistry, settings: Settings,
-                 store: ConversationStore | None = None) -> None:
+                 store: ConversationStore | None = None, *, route_requests: bool = False) -> None:
         self.provider = provider
         self.registry = registry
         self.settings = settings
         self.store = store or ConversationStore()
+        self.route_requests = route_requests
 
     def _execute_tool(self, conv: Conversation, ctx: ToolContext, name: str, args: dict[str, Any]) -> ToolResult:
         if name == "create_payment":
@@ -215,13 +217,13 @@ class AgentRunner:
                 return ToolResult(name, True, {"supplier_confirmation_required": True}, text, 0)
         return self.registry.execute(ctx, name, args)
 
-    async def run(self, user_text: str, conversation_id: str | None = None) -> AsyncIterator[dict[str, Any]]:
+    async def run(self, user_text: str, conversation_id: str | None = None, *, from_ui: bool = False) -> AsyncIterator[dict[str, Any]]:
         conv = self.store.get_or_create(conversation_id)
         async with conv.lock:
-            async for ev in self._run_locked(conv, user_text):
+            async for ev in self._run_locked(conv, user_text, from_ui=from_ui):
                 yield ev
 
-    async def _run_locked(self, conv: Conversation, user_text: str) -> AsyncIterator[dict[str, Any]]:
+    async def _run_locked(self, conv: Conversation, user_text: str, *, from_ui: bool) -> AsyncIterator[dict[str, Any]]:
         run_id = uuid.uuid4().hex[:12]
         yield {"type": "run_started", "run_id": run_id, "conversation_id": conv.id}
         today = clock.today()
@@ -242,11 +244,36 @@ class AgentRunner:
                 conv.messages.append({"role": "assistant", "content": text})
                 yield {"type": "done", "text": text, "steps": [], "conversation_id": conv.id}
                 return
+            intent = "bank"
+            if self.route_requests and not from_ui:
+                try:
+                    intent = await classify_intent(
+                        self.provider, user_text, conv.messages[:history_len],
+                        awaiting_supplier=conv.pending_supplier_payment is not None,
+                    )
+                except LLMError as error:
+                    del conv.messages[history_len:]
+                    yield {"type": "error", "message": error.message, "retryable": error.retryable}
+                    return
+                replies = {
+                    "smalltalk": "Я на связи. Могу помочь со счетами, платежами и финансами ИП.",
+                    "outside": "Могу помочь с банковскими операциями, налогами и финансами ИП.",
+                    "unclear": "Уточни, пожалуйста, что нужно сделать или о чём хочешь узнать.",
+                }
+                if intent in replies:
+                    conv.offered_unpaid_salaries = offered_unpaid_salaries
+                    del conv.messages[history_len:]
+                    yield {"type": "done", "text": replies[intent], "steps": [], "conversation_id": conv.id}
+                    return
+
+            if intent != "salary_batch":
+                tools = [tool for tool in tools if tool["name"] != "prepare_salary_batch"]
+
             ctx = ToolContext(db=db, settings=self.settings, conversation_id=conv.id,
                               bank=get_provider(self.settings))
             date_question = user_text.strip().casefold().rstrip("?! .")
             if pending_supplier := conv.pending_supplier_payment:
-                if date_question in {"да", "да, продолжай", "подтверждаю"}:
+                if intent == "approve_supplier" or date_question in {"да", "да, продолжай", "подтверждаю"}:
                     conv.pending_supplier_payment = None
                     result = self.registry.execute(ctx, "create_payment", pending_supplier.args)
                     text = result.summary
@@ -254,7 +281,7 @@ class AgentRunner:
                         yield result.ui_event
                         if not result.data.get("risk"):
                             text += ". Проверь реквизиты в карточке."
-                elif date_question in {"нет", "нет, отмена", "отмени", "отмена"}:
+                elif intent == "decline_supplier" or date_question in {"нет", "нет, отмена", "отмени", "отмена"}:
                     conv.pending_supplier_payment = None
                     text = "Хорошо, перевод отменён. Черновик не создан."
                 else:
@@ -267,26 +294,40 @@ class AgentRunner:
                 conv.messages.append({"role": "assistant", "content": text})
                 yield {"type": "done", "text": text, "steps": [], "conversation_id": conv.id}
                 return
-            draft_request = re.search(
-                r"\b(?:сделай|подготовь|создай|заполни|сформируй|скачай|собери)\b.*"
-                r"(?:деклараци|отч[её]т для налоговой)", user_text, re.I,
+            balance_question = " ".join(date_question.replace("ё", "е").split())
+            if intent == "balance" or re.fullmatch(
+                r"(?:пожалуйста,? )?(?:(?:покажи(?:те)?|выведи|проверь|посмотри|скажи) )?"
+                r"(?:мои счета|список моих счетов|(?:текущий )?баланс(?: моих счетов| на счетах| на счете)?|"
+                r"остат(?:ки|ок)(?: по счетам| на счетах| на счете)?|сколько (?:у меня )?"
+                r"(?:денег|средств)(?: у меня)?(?: на (?:моих )?(?:счетах|счете))?|"
+                r"сколько (?:у меня )?на (?:счетах|счете)|какой (?:у меня )?баланс(?: на счете)?)"
+                r"(?: ип)?(?:,? пожалуйста)?",
+                balance_question,
+            ):
+                name = "get_balance"
+                title, icon = self.registry.meta(name)
+                call = {"id": uuid.uuid4().hex, "name": name, "title": title, "icon": icon, "input": {}}
+                yield {"type": "tool_call", **call}
+                result = self.registry.execute(ctx, name, {})
+                step = {**call, "ok": result.ok, "summary": result.summary, "duration_ms": result.duration_ms}
+                yield {"type": "tool_result", **step, "output": result.data}
+                conv.messages.append({"role": "assistant", "content": result.summary})
+                yield {"type": "done", "text": result.summary, "steps": [step], "conversation_id": conv.id}
+                return
+            declaration = re.search(r"деклараци\w*|отч[её]т для налоговой", date_question)
+            wants_file = re.search(
+                r"\b(?:напиш\w*|состав\w*|сдела\w*|подготов\w*|созда\w*|заполн\w*|"
+                r"сформиру\w*|оформ\w*|скача\w*|собер\w*|нуж\w*|хочу|можно|давай)\b",
+                date_question,
             )
-            if draft_request:
-                if re.search(r"\b(?:последний|прошлый|предыдущий) месяц\b", user_text, re.I):
-                    text = "Для декларации ИП укажи квартал, полугодие, девять месяцев или год. За один месяц можно подготовить выписку."
-                elif re.search(r"\bусн\b|упрощ[её]н", user_text, re.I):
-                    text = ("В Беларуси УСН применяется организациями. Для ИП на общем порядке "
-                            "скажи «Подготовь черновик декларации по подоходному налогу за 9 месяцев 2026».")
-                else:
-                    try:
-                        year, month = tax_draft.reporting_period(user_text.casefold())
-                        attachment = tax_draft.prepare(db, self.settings.owner_client_id, year, month)
-                        yield {"type": "file_ready", "file": attachment}
-                        text = (f"Готов демо-черновик декларации ИП за период 01–{month:02d}.{year}. "
-                                "Заполнил ФИО, УНП и период. На первой странице — банковские обороты для сверки. "
-                                "Налоговый расчёт, ОКЭД и инспекцию нужно заполнить по данным учёта.")
-                    except BankError as exc:
-                        text = exc.message
+            if intent == "declaration" or (declaration and wants_file and not re.search(
+                r"\b(?:как|почему|зачем|когда|где|не надо|не нужно|не составляй|не заполняй)\b",
+                date_question,
+            )):
+                result = self.registry.execute(ctx, "prepare_tax_declaration", {"request": user_text})
+                if result.ui_event:
+                    yield result.ui_event
+                text = result.summary
                 conv.messages.append({"role": "assistant", "content": text})
                 yield {"type": "done", "text": text, "steps": [], "conversation_id": conv.id}
                 return
@@ -318,7 +359,8 @@ class AgentRunner:
                 yield {"type": "done", "text": text, "steps": [step], "conversation_id": conv.id}
                 return
             batch = payroll.salary_batch_command(user_text)
-            if batch and not (batch["salary_before"] or batch["salary_after"] or offered_unpaid_salaries):
+            if batch and not (batch["salary_before"] or batch["salary_after"] or offered_unpaid_salaries
+                              or intent == "salary_batch"):
                 text = "Уточни, что нужно перевести. Для выплаты зарплат напиши «Переведи зарплату всем»."
                 conv.messages.append({"role": "assistant", "content": text})
                 yield {"type": "done", "text": text, "steps": [], "conversation_id": conv.id}
@@ -349,12 +391,12 @@ class AgentRunner:
             salary_command = payroll.salary_command(user_text)
             pending_salary = conv.pending_salary
             salary_query = " ".join(user_text.casefold().rstrip(".!? ").split())
-            salary_list = re.fullmatch(
+            salary_list = intent == "salary_list" or re.fullmatch(
                 r"(?:(?:покажи )?(?:список (?:сотрудников|работников)|сотрудников|работников|зарплаты)"
                 r"|(?:кто |какие )?(?:мои|у меня) (?:работники|сотрудники)"
                 r"|какие (?:у (?:меня|сотрудников|работников) )?зарплаты)", salary_query,
             )
-            unpaid_salary = re.fullmatch(
+            unpaid_salary = intent == "salary_remaining" or re.fullmatch(
                 r"кому (?:(?:надо|нужно|ещ[её] надо|ещ[её] нужно|осталось) (?:перевести|переводить|выплатить|платить)"
                 r"|(?:ещ[её] )?не (?:переводили|перевели|перев[её]л|выплатили|платили)) зарплату(?: в этом месяце)?",
                 salary_query,
@@ -597,7 +639,10 @@ class AgentRunner:
                         title, icon = self.registry.meta(call.name)
                         yield {"type": "tool_call", "id": call.id, "name": call.name, "title": title, "icon": icon,
                                "input": call.input}
-                        res = self._execute_tool(conv, ctx, call.name, call.input)
+                        if call.name == "prepare_salary_batch" and intent != "salary_batch":
+                            res = ToolResult(call.name, False, {}, "Уточни, нужно ли подготовить зарплату всем.", 0)
+                        else:
+                            res = self._execute_tool(conv, ctx, call.name, call.input)
                         step = {"id": call.id, "name": call.name, "title": title, "icon": icon, "input": call.input,
                                 "ok": res.ok, "summary": res.summary, "duration_ms": res.duration_ms}
                         steps.append(step)
@@ -617,7 +662,7 @@ class AgentRunner:
                             yield {"type": "done", "text": text, "steps": steps, "conversation_id": conv.id}
                             return
                         if res.ui_event:
-                            if res.ui_event["type"] in {"confirmation_required", "draft_updated"}:
+                            if res.ui_event["type"] in {"confirmation_required", "draft_updated", "file_ready"}:
                                 yield res.ui_event
                             else:
                                 yield {"type": "data_changed", "scope": res.ui_event["type"]}

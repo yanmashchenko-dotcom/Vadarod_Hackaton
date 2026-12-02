@@ -26,7 +26,7 @@ from ..mock_bank import search as cp_search
 from ..mock_bank import serializers as ser
 from ..mock_bank import service
 from ..models import Transaction
-from ..services import forecast as forecast_service
+from ..services import forecast as forecast_service, tax_draft
 from ..services.classification import CATEGORIES, Category, classify
 from ..services.money import fmt_byn, from_minor, to_minor
 from .registry import Tool, ToolContext, ToolOutput, ToolRegistry
@@ -84,23 +84,23 @@ class NoParams(_Params):
 
 def get_balance(ctx: ToolContext, _: NoParams) -> ToolOutput:
     if _external(ctx):
-        provider = _bank(ctx)
-        accs = provider.list_accounts(ctx.settings.owner_client_id)
+        accs = _bank(ctx).list_accounts(ctx.settings.owner_client_id)
         if not accs:
             raise NotFound("В банковском источнике нет счетов клиента")
         primary = next((a for a in accs if a.is_primary), accs[0])
-        return ToolOutput(
-            {"primary_account": account_dict(primary), "accounts": [account_dict(a) for a in accs],
-             "currency": "BYN", "source": "bank_api"},
-            f"Баланс основного счёта: {fmt_byn(primary.balance_minor)}",
-        )
-    accs = service.accounts(ctx.db)
-    primary = service.primary_account(ctx.db)
-    return ToolOutput(
-        {"primary_account": ser.account_out(primary).model_dump(), "accounts": [ser.account_out(a).model_dump() for a in accs],
-         "currency": "BYN"},
-        f"Баланс основного счёта: {fmt_byn(primary.balance_minor)}",
+        data = {"primary_account": account_dict(primary), "accounts": [account_dict(a) for a in accs],
+                "currency": "BYN", "source": "bank_api"}
+        rows = [(a.title, a.balance_minor) for a in accs]
+    else:
+        accs = service.accounts(ctx.db)
+        primary = service.primary_account(ctx.db)
+        data = {"primary_account": ser.account_out(primary).model_dump(),
+                "accounts": [ser.account_out(a).model_dump() for a in accs], "currency": "BYN"}
+        rows = [(a.title, a.balance_minor) for a in accs]
+    summary = "Текущие остатки по счетам:\n" + "\n".join(
+        f"• {title} — {fmt_byn(balance)}" for title, balance in rows
     )
+    return ToolOutput(data, summary)
 
 
 # ---------- list_transactions ----------
@@ -272,6 +272,27 @@ def cancel_payment(ctx: ToolContext, p: PaymentIdParams) -> ToolOutput:
 
 
 # ---------- налоги ----------
+
+class DeclarationParams(_Params):
+    request: str = Field(description="Исходная фраза пользователя с периодом, если он указан.")
+
+
+def prepare_tax_declaration(ctx: ToolContext, p: DeclarationParams) -> ToolOutput:
+    request = p.request.casefold()
+    if re.search(r"\b(?:последний|прошлый|предыдущий) месяц\b", request):
+        raise ValidationFailed("Для декларации выбери квартал, полугодие, девять месяцев или год.")
+    if re.search(r"\bусн\b|упрощ[её]н", request):
+        raise ValidationFailed("В RISK доступен черновик декларации ИП по подоходному налогу.")
+    year, month = tax_draft.reporting_period(request)
+    attachment = tax_draft.prepare(ctx.db, ctx.settings.owner_client_id, year, month)
+    summary = (
+        f"Готов демо-черновик декларации ИП за период 01–{month:02d}.{year}. "
+        "Заполнил ФИО, УНП и период. На первой странице — банковские обороты для сверки. "
+        "Налоговый расчёт, ОКЭД и инспекцию нужно заполнить по данным учёта."
+    )
+    return ToolOutput({"year": year, "month": month}, summary,
+                      ui_event={"type": "file_ready", "file": attachment})
+
 
 class TaxPeriodParams(_Params):
     period: str = Field(pattern=r"^\d{4}-(\d{2}|Q[1-4])$", description="Период: ГГГГ-ММ (месяц) или ГГГГ-QN (квартал)")
@@ -560,6 +581,20 @@ def prepare_batch(ctx: ToolContext, p: BatchParams) -> ToolOutput:
     )
 
 
+class SalaryBatchParams(_Params):
+    exclude: list[str] = Field(description="Все имена сотрудников, которых пользователь явно исключил. Если исключений нет, передай пустой список.")
+
+
+def prepare_salary_batch(ctx: ToolContext, p: SalaryBatchParams) -> ToolOutput:
+    payment = service.prepare_salary_batch(ctx.db, p.exclude, ctx.conversation_id)
+    if payment is None:
+        return ToolOutput({"prepared": False}, "Среди выбранных сотрудников нет подходящих для выплаты.")
+    return ToolOutput(
+        _payment_for_llm(ctx, payment), f"Черновик зарплат на {fmt_byn(payment.amount_minor)}",
+        ui_event={"type": "confirmation_required", "payment": ser.payment_out(ctx.db, payment, with_token=True).model_dump(mode="json")},
+    )
+
+
 def prepare_savings(ctx: ToolContext, p: SavingsParams) -> ToolOutput:
     _ensure_payment_accounts(ctx)
     payment = service.prepare_savings(
@@ -657,6 +692,11 @@ def build_registry() -> ToolRegistry:
                      "Только для проверки обработки сбоя: имитирует 500 от банковского API. "
                      "Вызови, если пользователь явно просит показать поведение при ошибке.",
                      DemoFailureParams, demo_api_failure))
+    r.register(Tool("prepare_tax_declaration", "Черновик декларации", "document-text-outline",
+                    "Создаёт Word-черновик декларации ИП по подоходному налогу. "
+                    "Используй, когда пользователь просит составить или получить декларацию "
+                    "либо налоговый отчёт для инспекции. Если период не задан, применяется последний завершённый квартал.",
+                    DeclarationParams, prepare_tax_declaration))
     r.register(Tool("get_ledger", "Книга учёта", "book-outline",
                     "Книга доходов и расходов за период: строки с категориями, итоги доходов/расходов, доход в базе, "
                     "поступления вне базы, число операций на проверке.",
@@ -679,6 +719,10 @@ def build_registry() -> ToolRegistry:
     r.register(Tool("prepare_batch", "Пакет счетов", "albums-outline",
                     "Черновик пакета неоплаченных счетов за период. Передавай названия или УНП всех исключений. "
                     "Готовит одну карточку с одной подписью, без списания.", BatchParams, prepare_batch))
+    r.register(Tool("prepare_salary_batch", "Черновик зарплат", "documents-outline",
+                    "Готовит обычные зарплаты всем сотрудникам без выплаты в текущем месяце. "
+                    "Передай все названные исключения. Если имя исключённого неясно, сначала уточни его.",
+                    SalaryBatchParams, prepare_salary_batch))
     r.register(Tool("prepare_savings", "Перевод накоплений", "wallet-outline",
                     "Черновик перевода: deposit — с текущего на накопительный, withdraw — обратно с указанной суммой. "
                     "При deposit без суммы рассчитывает свободный остаток. Всегда требует подпись в интерфейсе.",
