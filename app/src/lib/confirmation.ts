@@ -76,6 +76,7 @@ export function confirmationReducer(state: ConfirmationState, action: Confirmati
       return { ...draftOf(state)!, payment: action.payment ?? state.payment,
                phase: 'failed', action: state.action, error: action.error,
                canRetry: action.code === 'cash_gap' || action.code === 'network_error' ||
+                         (state.action === 'send_code' && action.code === 'notify_unavailable') ||
                          state.action === 'partial' || state.action === 'refresh' };
     }
     case 'dismiss':

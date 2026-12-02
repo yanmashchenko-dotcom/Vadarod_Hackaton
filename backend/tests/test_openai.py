@@ -62,7 +62,7 @@ def test_full_agent_turn_through_openai_wire_format(client):
                               transport=httpx.MockTransport(handler))
     runner = AgentRunner(provider, REGISTRY, get_settings())
 
-    events = asyncio.run(_collect(runner.run("Сколько у меня на счёте?", None)))
+    events = asyncio.run(_collect(runner.run("Что видно по остаткам моих счетов?", None)))
 
     assert [e["name"] for e in events if e["type"] == "tool_call"] == ["get_balance"]
     assert events[-1]["type"] == "done" and events[-1]["text"] == "На счёте 21 127,83 BYN."

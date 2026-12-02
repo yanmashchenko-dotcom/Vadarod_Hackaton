@@ -189,6 +189,17 @@ npm run export:web               # статическая сборка в app/di
 
 IP компьютера вместо localhost: macOS `ipconfig getifaddr en0`, Windows `ipconfig` (IPv4), Linux `hostname -I`. Для веба на другом домене задайте `CORS_ORIGINS` в `backend/.env`.
 
+### Диктовка в Expo Go
+
+После установки зависимостей бэкенда один раз загрузите модель на сервер:
+
+```bash
+cd backend
+.venv/bin/python -c 'from faster_whisper.utils import download_model; download_model("base")'
+```
+
+Микрофон в чате начинает запись с разрешения телефона. Нажмите «Готово», чтобы получить текст в поле ввода. Запись длится до 30 секунд. Expo Go отправляет аудио на бэкенд RISK, где Whisper распознаёт его локально. Браузер использует свой механизм диктовки.
+
 ### Веб-версия на одном адресе с API
 
 Выполните из корня проекта в двух вкладках терминала:

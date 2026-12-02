@@ -58,14 +58,14 @@ def make_provider() -> LLMProvider:
 
 @lru_cache
 def get_runner() -> AgentRunner:
-    return AgentRunner(make_provider(), REGISTRY, get_settings())
+    return AgentRunner(make_provider(), REGISTRY, get_settings(), route_requests=True)
 
 
 @router.post("/chat")
 async def chat(body: ChatRequest, stream: bool = Query(True, description="false — вернуть все события одним JSON")):
     runner = get_runner()
     text = body.message.strip() if body.message else describe_ui_event(body.event.model_dump())
-    events = runner.run(text, body.conversation_id)
+    events = runner.run(text, body.conversation_id, from_ui=body.event is not None)
 
     if not stream:
         return {"events": [ev async for ev in events]}

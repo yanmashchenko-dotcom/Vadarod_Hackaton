@@ -1,5 +1,7 @@
+from unittest.mock import patch
 from urllib.parse import parse_qs
 
+import httpx
 import pytest
 
 from app.config import Settings
@@ -51,3 +53,27 @@ def test_sms_is_opt_in_and_sends_the_code_through_twilio(monkeypatch):
     assert notify.send_code(settings, "012345", 1) == [
         {"channel": "sms", "recipient": "+***4567", "status": "sent"},
     ]
+
+
+@pytest.mark.parametrize(("failures", "attempts", "sent"), [
+    ([httpx.ConnectError("unreachable")], 2, True),
+    ([httpx.ConnectTimeout("timeout")], 2, True),
+    ([httpx.ConnectError("unreachable")] * 2, 2, False),
+    ([httpx.ReadTimeout("timeout")], 1, False),
+])
+def test_telegram_retries_only_connection_failures(failures, attempts, sent):
+    settings = Settings(
+        _env_file=None, otp_channels="telegram", telegram_bot_token="test-token", telegram_chat_id="12345678",
+    )
+
+    with patch.object(httpx, "post", side_effect=[*failures, httpx.Response(200)]) as post:
+        if sent:
+            assert notify.send_code(settings, "012345", 1) == [
+                {"channel": "telegram", "recipient": "t***5678", "status": "sent"},
+            ]
+            assert post.call_args_list[0] == post.call_args_list[1]
+        else:
+            with pytest.raises(notify.NotifyError, match="Попробуйте ещё раз"):
+                notify.send_code(settings, "012345", 1)
+
+    assert post.call_count == attempts

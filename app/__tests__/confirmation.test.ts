@@ -58,6 +58,17 @@ describe('состояние черновика: реквизиты → код �
     expect(confirmationReducer(biz, { type: 'submit', action: 'send_code' })).toBe(biz);
   });
 
+  it('повторяет отправку кода из той же карточки после сбоя канала', () => {
+    const draft = confirmationReducer(initialConfirmation, { type: 'request', payment: pending });
+    const sending = confirmationReducer(draft, { type: 'submit', action: 'send_code' });
+    const failed = confirmationReducer(sending, {
+      type: 'failed', error: 'Код не отправлен', code: 'notify_unavailable',
+    });
+    expect(failed).toMatchObject({ phase: 'failed', action: 'send_code', canRetry: true, payment: pending });
+    const retry = confirmationReducer(failed, { type: 'submit', action: 'send_code' });
+    expect(confirmationReducer(retry, codeSent)).toMatchObject({ phase: 'code_sent', payment: pending, otp: '' });
+  });
+
   it('succeeded без submit игнорируется', () => {
     expect(confirmationReducer(initialConfirmation, { type: 'succeeded', payment: executed }).phase).toBe('idle');
   });

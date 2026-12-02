@@ -79,7 +79,7 @@ def test_full_agent_turn_through_gemini_wire_format(client):
     runner = AgentRunner(provider, REGISTRY, get_settings())
 
     async def collect():
-        return [ev async for ev in runner.run("Сколько у меня на счёте?", None)]
+        return [ev async for ev in runner.run("Что видно по остаткам моих счетов?", None)]
     events = asyncio.run(collect())
 
     assert [e["name"] for e in events if e["type"] == "tool_call"] == ["get_balance"]

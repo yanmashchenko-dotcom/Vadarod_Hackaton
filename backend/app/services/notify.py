@@ -47,19 +47,20 @@ def otp_message(payment_id: int) -> str:
 
 def _send_telegram(settings: Settings, code: str) -> dict:
     url = f"https://api.telegram.org/bot{settings.telegram_bot_token}/sendMessage"
+    payload = {
+        "chat_id": settings.telegram_chat_id,
+        "text": f"Ваш код: <b>{escape(code)}</b>",
+        "parse_mode": "HTML",
+        "disable_web_page_preview": True,
+    }
     try:
-        res = httpx.post(
-            url,
-            json={
-                "chat_id": settings.telegram_chat_id,
-                "text": f"Ваш код: <b>{escape(code)}</b>",
-                "parse_mode": "HTML",
-                "disable_web_page_preview": True,
-            },
-            timeout=10.0,
-        )
+        try:
+            res = httpx.post(url, json=payload, timeout=10.0)
+        except (httpx.ConnectError, httpx.ConnectTimeout):
+            # Telegram ещё не получил запрос. При таймауте ответа повтор оставляем пользователю.
+            res = httpx.post(url, json=payload, timeout=10.0)
     except httpx.HTTPError as e:
-        raise NotifyError(f"Не удалось связаться с Telegram: {type(e).__name__}") from e
+        raise NotifyError("Не удалось отправить код через Telegram. Попробуйте ещё раз.") from e
     if res.status_code >= 400:
         # Не включаем тело ответа: там может быть служебная информация о боте.
         raise NotifyError(f"Telegram отклонил отправку (HTTP {res.status_code}). Проверьте токен и chat ID.")

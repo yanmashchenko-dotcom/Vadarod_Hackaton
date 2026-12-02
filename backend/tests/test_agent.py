@@ -336,8 +336,20 @@ def test_current_date_uses_server_clock(client, question):
     assert response["text"] == "Сегодня 02.12.2026."
 
 
+@pytest.mark.parametrize("question", ["Мои счета", "Покажи баланс на счетах", "Сколько у меня денег на счёте?"])
+def test_account_questions_use_current_bank_balances(client, question):
+    from app.services.money import fmt_byn, to_minor
+
+    accounts = client.get("/bank/account").json()["accounts"]
+    events = run(AgentRunner(NotConfiguredProvider(), REGISTRY, get_settings()), question)
+    result = next(event for event in events if event["type"] == "tool_result")
+    assert result["output"]["accounts"] == accounts
+    assert all(f"{account['title']} — {fmt_byn(to_minor(account['balance']))}" in events[-1]["text"]
+               for account in accounts)
+
+
 def test_llm_not_configured_reports_error(client):
-    events = run(AgentRunner(NotConfiguredProvider(), REGISTRY, get_settings()), "Сколько на счёте?")
+    events = run(AgentRunner(NotConfiguredProvider(), REGISTRY, get_settings()), "Составь прогноз денежных потоков")
     err = next(e for e in events if e["type"] == "error")
     assert "ANTHROPIC_API_KEY" in err["message"]
 
@@ -473,3 +485,26 @@ def test_payment_code_question_still_reaches_model(db):
     events = run(runner, "Напиши код подтверждения платежа")
     assert provider.seen_messages
     assert "карточке платежа" in events[-1]["text"]
+
+
+def test_contextual_routing_uses_history_and_rejects_unrelated_requests(client):
+    class IntentProvider(FakeProvider):
+        async def stream_turn(self, system, messages, tools):
+            import json
+
+            assert not tools
+            payload = json.loads(messages[-1]["content"])
+            if payload["message"] == "А на накопительном?":
+                assert any(item["text"] == "Чё у меня по деньгам?" for item in payload["recent"])
+            async for event in super().stream_turn(system, messages, tools):
+                yield event
+
+    provider = IntentProvider([("balance", []), ("outside", []), ("balance", [])])
+    runner = AgentRunner(provider, REGISTRY, get_settings(), route_requests=True)
+    first = run(runner, "Чё у меня по деньгам?")
+    conv_id = first[-1]["conversation_id"]
+    rejected = run(runner, "Сочини куплет про банковский дождь", conv_id)
+    continued = run(runner, "А на накопительном?", conv_id)
+    assert [event["type"] for event in rejected] == ["run_started", "done"]
+    assert "Могу помочь с банковскими" in rejected[-1]["text"]
+    assert next(event for event in continued if event["type"] == "tool_call")["name"] == "get_balance"
