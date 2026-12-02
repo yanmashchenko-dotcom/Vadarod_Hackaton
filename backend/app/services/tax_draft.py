@@ -10,7 +10,6 @@ from .. import clock
 from ..errors import ValidationFailed
 from ..mock_bank import service
 from ..models import Client
-from ..seed_hackathon import CLIENTS
 from .money import fmt_byn
 
 TEMPLATE = Path(__file__).resolve().parents[1] / "templates" / "by-ip-income-tax-2026.docx"
@@ -84,16 +83,9 @@ def prepare(db, client_id: int, year: int, month: int) -> dict[str, str]:
     if year != 2026 or month not in {3, 6, 9, 12}:
         raise ValidationFailed("В RISK доступен бланк за 2026 год. Укажи квартал, полугодие, девять месяцев или год.")
     client = db.get(Client, client_id)
-    if client is not None and client.kind == "ip":
-        full_name, unp = client.name, client.unp
-    elif client is None:
-        # Старые демобазы не содержат справочник клиентов. Берём известный демопрофиль по ID.
-        demo = next((entry for entry in CLIENTS if entry[0] == client_id), None)
-        if demo is None or not demo[1].startswith("Индивидуальный предприниматель "):
-            raise ValidationFailed("Для черновика нужен профиль ИП с ФИО и УНП.")
-        full_name, unp = demo[1], demo[2]
-    else:
-        raise ValidationFailed("Этот бланк предназначен для ИП на общем порядке налогообложения.")
+    if client is None or client.kind != "ip":
+        raise ValidationFailed("Для черновика нужен профиль ИП с ФИО и УНП.")
+    full_name, unp = client.name, client.unp
     name = full_name.removeprefix("Индивидуальный предприниматель ")
     rows = [row for row in service.ledger_entries(db)
             if row.booked_at.year == year and row.booked_at.month <= month and row.category != "own_transfer"]

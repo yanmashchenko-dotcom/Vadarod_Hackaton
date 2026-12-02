@@ -41,6 +41,7 @@ class ToolContext:
     db: Session
     settings: Settings
     conversation_id: str | None = None
+    bank: object | None = None  # BankDataProvider: zip | api | esb
 
 
 @dataclass

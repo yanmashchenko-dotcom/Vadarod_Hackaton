@@ -63,15 +63,34 @@ app/  (Expo SDK 58, Expo Router, TypeScript)          backend/  (FastAPI, SQLAlc
 │ lib/ steps, confirmation      │  REST /bank/*      │ mock_bank/ роутер + сервис + /api/v1/...      │
 │ api/ типизированный клиент    │ ─────────────────▶ │ services/ налоги, классификация, OTP,         │
 └───────────────────────────────┘  OTP / подпись     │           notify, forecast — чистые модули    │
-                                                      │ seed_hackathon.py · seed.py · SQLite         │
+                                                      │ integration/ BankDataProvider (zip/api)      │
+                                                      │ bank_demo.zip · seed.py · SQLite            │
                                                       └──────────────────────────────────────────────┘
 ```
 
 - **mock_bank/** — сервис (единственное место, где меняются деньги), `/bank/*` и spec-роутер `/api/v1/...`. Инструменты агента вызывают тот же сервис, что и REST.
+- **integration/** — единый контракт `BankDataProvider`, DTO, `ZipDataProvider` для демо-архива, `BankApiDataProvider` для REST/JSON банка (JWT, `X-Request-ID`, ретраи, маппинг decimal → копейки) и `mapping.py`. Бизнес-логика не знает, откуда данные.
 - **services/** — `notify.py` (реальная отправка SMTP/Telegram), `otp.py` (хеш, TTL, попытки), `forecast.py` (факты/допущения), `tax.py`, `classification.py`, `ledger.py`, `periods.py`, `tax_config.py`.
-- **tools/** — 18 инструментов, включая `find_transaction`, `prepare_payment_from_transaction`, `fill_document`, `get_document`, `forecast_cash`, `demo_api_failure`. Подписи и отправки кода среди них нет.
+- **tools/** — 22 инструмента, включая `find_transaction`, `prepare_payment_from_transaction`, `fill_document`, `get_document`, `forecast_cash`, `demo_api_failure`. Подписи и отправки кода среди них нет.
 - **agent/** — `llm.py` (интерфейс провайдера), `openai_provider.py`, `gemini_provider.py`, `anthropic_provider.py`, `loop.py`, `prompts.py`, `router.py`.
 - Деньги хранятся в копейках (`int`), округление налога — `ROUND_HALF_UP`.
+
+### Источник банковских данных
+
+При первом запуске рабочие демоданные читаются из архива
+`backend/data/bank_demo.zip` (клиенты, счета, остатки, контрагенты, операции,
+документы, счета на оплату). Архив — подготовленный JSON-набор из синтетических материалов `Хакатон/`. RISK читает его при инициализации новой SQLite. После этого операции и остатки берутся из SQLite, поэтому перезапуск сервера их сохраняет. Подключение к банковскому HTTP API проверяется на демо-эндпоинтах.
+
+```
+DATA_SOURCE=zip   → ZipDataProvider      (демо, офлайн)
+DATA_SOURCE=api   → BankApiDataProvider  (REST/JSON банка: JWT + X-Request-ID)
+DATA_SOURCE=esb   → заготовка под шину банка (тот же контракт)
+```
+
+- В `zip`-режиме архив загружается в локальную SQLite: она нужна для UI, истории и демо-платежей.
+- В `api`-режиме `seed()` не вызывается: локальная БД остаётся хранилищем черновиков, OTP и аудита, а инструменты агента читают баланс, операции, контрагентов, счета на оплату и документы через HTTP-адаптер. Дашборд, налоги и прогноз используют локальные данные. Подписание в RISK имитирует операцию в локальной БД, вызова платёжного API банка нет.
+- `GET /api/meta` отдаёт `data_source` и `bank_api_configured`; `POST /api/admin/bank-sync` проверяет, доступен ли профиль клиента через выбранный провайдер.
+- Для демонстрации API-режима запустите второй backend на `:8001` в `zip`-режиме (он играет роль банка), а основной — с `DATA_SOURCE=api` и `BANK_API_BASE_URL=http://127.0.0.1:8001`. В шагах агента будет видно, что данные пришли по HTTP, а не из своей БД.
 
 ### События стрима (`POST /api/agent/chat`, `application/x-ndjson`)
 
@@ -93,7 +112,7 @@ cp -n .env.example .env          # создаёт .env при первом за�
 .venv/bin/uvicorn app.main:app --host 0.0.0.0 --port 8000
 ```
 
-Проверка: `http://<IP>:8000/api/health`, документация: `http://<IP>:8000/docs`. При первом старте создаётся `risk.db` с синтетическими данными из `Хакатон/` (10 клиентов, 23 контрагента, 30 документов, история операций и отдельный счёт налоговой копилки). Путь к существующей базе задаётся в `DATABASE_URL`. `DEMO_TODAY=2026-12-02` фиксирует «сегодня».
+Проверка: `http://<IP>:8000/api/health`, документация: `http://<IP>:8000/docs`. При первом старте создаётся `risk.db` с синтетическими данными из `backend/data/bank_demo.zip` (10 клиентов, 31 контрагент, 30 документов, 50 операций и отдельный счёт налоговой копилки). Путь к существующей базе задаётся в `DATABASE_URL`. `DEMO_TODAY=2026-12-02` фиксирует «сегодня».
 
 **Локальная модель.** Установите [Ollama](https://ollama.com/download) и запустите в отдельном терминале:
 
@@ -170,13 +189,24 @@ npm run export:web               # статическая сборка в app/di
 
 IP компьютера вместо localhost: macOS `ipconfig getifaddr en0`, Windows `ipconfig` (IPv4), Linux `hostname -I`. Для веба на другом домене задайте `CORS_ORIGINS` в `backend/.env`.
 
+### Веб-версия на одном адресе с API
+
+Выполните из корня проекта в двух вкладках терминала:
+
+```bash
+cd app && EXPO_NO_DOTENV=1 EXPO_PUBLIC_API_URL=same-origin npm run export:web
+cd backend && .venv/bin/uvicorn app.main:app --host 127.0.0.1 --port 8787
+```
+
+Перезапустите бэкенд после первого экспорта, чтобы он подключил `app/dist`. Диктовка в мобильном браузере требует HTTPS.
+
 ### Проверки
 
 ```bash
-cd backend && .venv/bin/pytest -q     # 75 тестов: налоги, классификация, OTP, документы, ошибки, цикл агента
-cd app && npm test                    # 23 теста: формат, шаги/NDJSON, состояние черновика
+cd backend && .venv/bin/pytest -q     # Налоги, классификация, OTP, документы, ошибки, цикл агента, провайдеры данных
+cd app && npm test                    # 29 тестов: формат, шаги/NDJSON, состояние черновика
 cd app && npm run lint                # tsc --noEmit
-cd app && npm run export:web          # Expo Go-совместимая веб-сборка
+cd app && npm run export:web          # Веб-сборка Expo
 ```
 
 ---
@@ -216,5 +246,5 @@ cd app && npm run export:web          # Expo Go-совместимая веб-с
 
 ## Конфигурация
 
-`backend/.env`: `LLM_PROVIDER`, `OPENAI_API_KEY`, `OPENAI_MODEL`, `OPENAI_BASE_URL`, `GEMINI_API_KEY`, `GEMINI_MODEL`, `ANTHROPIC_API_KEY`, `LLM_MODEL`, `LLM_FALLBACKS`, `DATABASE_URL`, `CORS_ORIGINS`, `OWNER_NAME`, `OWNER_CLIENT_ID`, `DEMO_TODAY`, `OTP_CHANNELS`, `OTP_TTL_SECONDS`, `OTP_MAX_ATTEMPTS`, `OTP_RESEND_SECONDS`, `TELEGRAM_BOT_TOKEN`, `TELEGRAM_CHAT_ID`, `SMTP_*`, `OWNER_EMAIL`.
+`backend/.env`: `LLM_PROVIDER`, `OPENAI_API_KEY`, `OPENAI_MODEL`, `OPENAI_BASE_URL`, `GEMINI_API_KEY`, `GEMINI_MODEL`, `ANTHROPIC_API_KEY`, `LLM_MODEL`, `LLM_FALLBACKS`, `DATABASE_URL`, `DATA_SOURCE`, `BANK_ZIP_PATH`, `BANK_API_BASE_URL`, `BANK_API_TOKEN`, `BANK_API_TIMEOUT_SECONDS`, `BANK_API_RETRIES`, `CORS_ORIGINS`, `OWNER_NAME`, `OWNER_CLIENT_ID`, `DEMO_TODAY`, `OTP_CHANNELS`, `OTP_TTL_SECONDS`, `OTP_MAX_ATTEMPTS`, `OTP_RESEND_SECONDS`, `TELEGRAM_BOT_TOKEN`, `TELEGRAM_CHAT_ID`, `SMTP_*`, `OWNER_EMAIL`.
 `app/.env`: `EXPO_PUBLIC_API_URL`.

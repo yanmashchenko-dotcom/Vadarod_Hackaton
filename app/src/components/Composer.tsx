@@ -8,7 +8,7 @@ interface Dictation {
   lang: string;
   continuous: boolean;
   interimResults: boolean;
-  processLocally: boolean;
+  processLocally?: boolean;
   onresult: ((event: { results: ArrayLike<ArrayLike<{ transcript: string }>> }) => void) | null;
   onerror: ((event: { error: string }) => void) | null;
   onend: (() => void) | null;
@@ -36,6 +36,7 @@ export function Composer({ onSend, onPlus, onMic, busy }: Props) {
   const inputRef = useRef<ComponentRef<typeof TextInput>>(null);
   const recognition = useRef<Dictation | null>(null);
   const installing = useRef(false);
+  const useBrowserService = useRef(false);
   const [listening, setListening] = useState(false);
 
   useEffect(() => () => {
@@ -68,17 +69,18 @@ export function Composer({ onSend, onPlus, onMic, busy }: Props) {
     }
 
     const Recognition = browser.SpeechRecognition ?? browser.webkitSpeechRecognition;
-    if (!Recognition || !('processLocally' in Recognition.prototype)) {
+    if (!Recognition) {
       inputRef.current?.focus();
-      onMic('Этот браузер не поддерживает локальную диктовку. Можно использовать системную диктовку.');
+      onMic('Микрофон чата недоступен в этом браузере. На iPhone открой RISK в Safari, на Android — в Chrome.');
       return;
     }
 
     const active = new Recognition();
     const prefix = text.trimEnd();
     active.lang = 'ru-RU';
-    active.processLocally = true;
-    active.continuous = true;
+    const local = !useBrowserService.current && 'processLocally' in active;
+    if (local) active.processLocally = true;
+    active.continuous = local;
     active.interimResults = true;
     const finish = () => {
       if (recognition.current !== active) return;
@@ -91,16 +93,28 @@ export function Composer({ onSend, onPlus, onMic, busy }: Props) {
         .filter(Boolean).join(' ');
       setText([prefix, transcript].filter(Boolean).join(' '));
     };
-    active.onend = finish;
+    const offerBrowserService = () => {
+      useBrowserService.current = true;
+      onMic('Локальное распознавание недоступно. Нажми микрофон ещё раз, чтобы использовать службу браузера.');
+    };
+    active.onend = () => {
+      if (recognition.current !== active) return;
+      finish();
+      onMic('');
+    };
     active.onerror = ({ error }) => {
       if (recognition.current !== active) return;
       finish();
+      if (local && ['language-not-supported', 'language-unavailable', 'service-not-allowed', 'network'].includes(error)) {
+        offerBrowserService();
+        return;
+      }
       const messages: Record<string, string> = {
         'not-allowed': 'Доступ к микрофону запрещён. Разреши его для этой страницы в браузере.',
-        'service-not-allowed': 'Браузер заблокировал распознавание речи. Открой RISK в обычном окне Chrome или используй системную диктовку.',
-        'audio-capture': 'Браузер не смог открыть микрофон. Проверь выбранный микрофон и доступ к нему в настройках macOS.',
+        'service-not-allowed': 'Распознавание заблокировано. Открой RISK в Safari на iPhone или в обычном окне Chrome на Android.',
+        'audio-capture': 'Браузер не смог открыть микрофон. Проверь доступ к микрофону в настройках браузера и устройства.',
         'no-speech': 'Речь не слышна. Нажми микрофон и начни говорить.',
-        'language-not-supported': 'Этот браузер не поддерживает локальную диктовку на русском.',
+        'language-not-supported': 'Распознавание речи на русском недоступно в этом браузере.',
         'language-unavailable': 'Русский языковой пакет для локальной диктовки недоступен.',
         network: 'Браузер не смог запустить распознавание речи. Попробуй системную диктовку.',
       };
@@ -108,9 +122,9 @@ export function Composer({ onSend, onPlus, onMic, busy }: Props) {
     };
     recognition.current = active;
     setListening(true);
-    onMic('');
+    onMic(local ? '' : 'Речь распознаёт служба браузера.');
     try {
-      if (Recognition.install) {
+      if (local && Recognition.install) {
         installing.current = true;
         onMic('Подготавливаем русский язык для диктовки…');
         const options = { langs: [active.lang], processLocally: true as const };
@@ -120,15 +134,17 @@ export function Composer({ onSend, onPlus, onMic, busy }: Props) {
         if (recognition.current !== active) return;
         if (!ready) {
           finish();
-          onMic('Браузер не смог установить русский язык для локальной диктовки.');
+          offerBrowserService();
           return;
         }
         onMic('');
       }
       active.start();
     } catch {
+      if (recognition.current !== active) return;
       finish();
-      onMic('Не удалось запустить диктовку. Проверь доступ к микрофону и настройки браузера.');
+      if (local) offerBrowserService();
+      else onMic('Не удалось запустить диктовку. Проверь доступ к микрофону и настройки браузера.');
     } finally {
       installing.current = false;
     }

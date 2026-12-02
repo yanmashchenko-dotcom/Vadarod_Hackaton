@@ -12,11 +12,15 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
-from ..errors import InsufficientFunds, ValidationFailed
+from ..errors import InsufficientFunds, NotFound, ValidationFailed
 
 from sqlalchemy import select
 
 from ..errors import DemoApiFailure
+from ..integration.bridge import (account_dict, counterparty_dict, document_dict,
+                                  ensure_local_accounts, ensure_local_counterparty,
+                                  transaction_dict)
+from ..integration.factory import get_provider
 from ..mock_bank import documents as doc_service
 from ..mock_bank import search as cp_search
 from ..mock_bank import serializers as ser
@@ -44,6 +48,22 @@ def _tx_brief(t) -> dict:
     }
 
 
+def _bank(ctx: ToolContext):
+    return ctx.bank if ctx.bank is not None else get_provider(ctx.settings)
+
+
+def _external(ctx: ToolContext) -> bool:
+    return ctx.settings.data_source.strip().lower() == "api"
+
+
+def _ensure_payment_accounts(ctx: ToolContext) -> None:
+    """В API-режиме создаёт локальные счета для черновика платежа (только по требованию)."""
+    if not _external(ctx):
+        return
+    ensure_local_accounts(ctx.db, _bank(ctx).list_accounts(ctx.settings.owner_client_id))
+    ctx.db.flush()
+
+
 def _payment_for_llm(ctx: ToolContext, p) -> dict:
     data = ser.payment_out(ctx.db, p).model_dump(mode="json")
     data.pop("confirm_token", None)
@@ -63,6 +83,17 @@ class NoParams(_Params):
 
 
 def get_balance(ctx: ToolContext, _: NoParams) -> ToolOutput:
+    if _external(ctx):
+        provider = _bank(ctx)
+        accs = provider.list_accounts(ctx.settings.owner_client_id)
+        if not accs:
+            raise NotFound("В банковском источнике нет счетов клиента")
+        primary = next((a for a in accs if a.is_primary), accs[0])
+        return ToolOutput(
+            {"primary_account": account_dict(primary), "accounts": [account_dict(a) for a in accs],
+             "currency": "BYN", "source": "bank_api"},
+            f"Баланс основного счёта: {fmt_byn(primary.balance_minor)}",
+        )
     accs = service.accounts(ctx.db)
     primary = service.primary_account(ctx.db)
     return ToolOutput(
@@ -86,6 +117,25 @@ class ListTransactionsParams(_Params):
 
 
 def list_transactions(ctx: ToolContext, p: ListTransactionsParams) -> ToolOutput:
+    if _external(ctx):
+        provider = _bank(ctx)
+        accs = provider.list_accounts(ctx.settings.owner_client_id)
+        selected = accs if p.all_accounts else accs[:1]
+        items = []
+        for account in selected:
+            items.extend(provider.list_transactions(
+                account.number, date_from=p.date_from, date_to=p.date_to, limit=p.limit,
+            ))
+        if p.direction:
+            items = [t for t in items if t.direction == p.direction]
+        if p.category:
+            items = [t for t in items if t.category == p.category.value]
+        if p.needs_review is not None:
+            items = [t for t in items if t.needs_review == p.needs_review]
+        items = sorted(items, key=lambda t: t.booked_at, reverse=True)[:p.limit]
+        return ToolOutput({"items": [transaction_dict(t) for t in items], "returned": len(items),
+                           "total_matching": len(items), "source": "bank_api"},
+                          f"Найдено операций: {len(items)}")
     account_id = None if p.all_accounts else service.primary_account(ctx.db).id
     items, total = service.list_transactions(
         ctx.db, limit=p.limit, date_from=p.date_from, date_to=p.date_to, direction=p.direction,
@@ -102,7 +152,39 @@ class FindCounterpartyParams(_Params):
     query: str = Field(min_length=2, max_length=120, description="Название получателя или УНП (9 цифр), как сказал пользователь")
 
 
+def _find_counterparty_external(ctx: ToolContext, p: FindCounterpartyParams) -> ToolOutput:
+    provider = _bank(ctx)
+    infos = provider.list_counterparties(ctx.settings.owner_client_id)
+    if p.query.isdigit() and len(p.query) == 9:
+        hits = [info for info in infos if info.unp == p.query]
+        if hits:
+            matches = []
+            for info in hits:
+                local = ensure_local_counterparty(ctx.db, info)
+                matches.append({**counterparty_dict(info), "id": local.id, "score": 1.0,
+                                "reliability": ser.counterparty_check(local).model_dump()})
+            return ToolOutput({"query": p.query, "matches": matches, "exact": True,
+                               "ambiguous": False, "note": "Найдено по УНП.", "source": "bank_api"},
+                              f"Найден: {matches[0]['name']}")
+    # Ищем по данным банка, а локальную карточку создаём только для выбранных
+    # кандидатов — иначе в API-режиме получился бы кэш всего справочника.
+    candidates = {-(i + 1): info for i, info in enumerate(infos)}
+    result = cp_search.search(p.query, [(key, info.name) for key, info in candidates.items()])
+    matches = []
+    for match in result.matches:
+        info = candidates[match.id]
+        local = ensure_local_counterparty(ctx.db, info)
+        matches.append({**counterparty_dict(info), "id": local.id, "score": match.score,
+                        "reliability": ser.counterparty_check(local).model_dump()})
+    summary = (f"Найден: {matches[0]['name']}" if matches else f"«{p.query}» не найден")
+    return ToolOutput({"query": p.query, "matches": matches, "exact": result.exact,
+                       "ambiguous": result.ambiguous, "note": result.note, "source": "bank_api"},
+                      summary)
+
+
 def find_counterparty(ctx: ToolContext, p: FindCounterpartyParams) -> ToolOutput:
+    if _external(ctx):
+        return _find_counterparty_external(ctx, p)
     result, by_id = service.search_counterparties(ctx.db, p.query)
     matches = [{**ser.counterparty_out(by_id[m.id]).model_dump(), "score": m.score, "reliability": ser.counterparty_check(by_id[m.id]).model_dump()} for m in result.matches]
     if not result.exact:
@@ -149,6 +231,7 @@ class CreatePaymentParams(_Params):
 
 
 def create_payment(ctx: ToolContext, p: CreatePaymentParams) -> ToolOutput:
+    _ensure_payment_accounts(ctx)
     try:
         payment = service.create_payment(
             ctx.db, counterparty_id=p.counterparty_id, amount_minor=to_minor(p.amount), purpose=p.purpose,
@@ -323,6 +406,7 @@ class PreparePaymentFromTransactionParams(_Params):
 
 
 def prepare_payment_from_transaction(ctx: ToolContext, p: PreparePaymentFromTransactionParams) -> ToolOutput:
+    _ensure_payment_accounts(ctx)
     tx = service.get_transaction(ctx.db, p.transaction_id)
     if tx.counterparty_id is None:
         raise ValidationFailed("У найденной операции нет контрагента — уточните получателя", transaction_id=tx.id)
@@ -399,6 +483,13 @@ def fill_document(ctx: ToolContext, p: FillDocumentParams) -> ToolOutput:
 
 
 def get_document(ctx: ToolContext, p: DocumentIdParams) -> ToolOutput:
+    if _external(ctx):
+        provider = _bank(ctx)
+        doc = next((d for d in provider.list_documents(ctx.settings.owner_client_id)
+                    if str(d.id) == str(p.document_id)), None)
+        if doc is not None:
+            return ToolOutput({"document": document_dict(doc), "source": "bank_api"},
+                              f"Документ #{doc.id}: {doc.status}")
     doc = doc_service.get_document(ctx.db, ctx.settings.owner_client_id, p.document_id)
     return ToolOutput({"document": doc_service.doc_out(doc).model_dump(mode="json")},
                       f"Документ #{doc.id}: {doc.status}")
@@ -444,6 +535,16 @@ class YearReportParams(_Params):
 
 
 def list_invoices(ctx: ToolContext, p: InvoicePeriodParams) -> ToolOutput:
+    if _external(ctx):
+        provider = _bank(ctx)
+        rows = [inv for inv in provider.list_invoices(ctx.settings.owner_client_id)
+                if inv.date and p.date_from <= inv.date <= p.date_to]
+        data = [{"id": inv.id, "number": inv.number, "date": inv.date.isoformat(),
+                 "due_date": inv.due_date.isoformat() if inv.due_date else None,
+                 "amount": float(from_minor(inv.amount_minor)), "counterparty": inv.counterparty_name,
+                 "status": inv.status} for inv in rows[:20]]
+        return ToolOutput({"invoices": data, "total": len(rows), "source": "bank_api"},
+                          f"Неоплаченных счетов: {len(rows)}")
     rows = service.unpaid_invoices(ctx.db, p.date_from, p.date_to)
     data = [ser.invoice_out(row).model_dump(mode="json") for row in rows[:20]]
     return ToolOutput({"invoices": data, "total": len(rows), "source": "GET /bank/invoices · демо"},
@@ -451,6 +552,7 @@ def list_invoices(ctx: ToolContext, p: InvoicePeriodParams) -> ToolOutput:
 
 
 def prepare_batch(ctx: ToolContext, p: BatchParams) -> ToolOutput:
+    _ensure_payment_accounts(ctx)
     payment = service.prepare_batch(ctx.db, p.date_from, p.date_to, p.exclude, ctx.conversation_id)
     return ToolOutput(
         _payment_for_llm(ctx, payment), f"Пакет из {len(payment.invoice_ids)} счетов на {fmt_byn(payment.amount_minor)}",
@@ -459,6 +561,7 @@ def prepare_batch(ctx: ToolContext, p: BatchParams) -> ToolOutput:
 
 
 def prepare_savings(ctx: ToolContext, p: SavingsParams) -> ToolOutput:
+    _ensure_payment_accounts(ctx)
     payment = service.prepare_savings(
         ctx.db, p.direction, to_minor(p.amount) if p.amount is not None else None, ctx.conversation_id,
     )

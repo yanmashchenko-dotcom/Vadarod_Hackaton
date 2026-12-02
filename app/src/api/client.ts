@@ -38,7 +38,7 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
     });
   } catch {
     throw new ApiError(
-      `Нет связи с сервером ${API_URL}. Проверьте, что backend запущен и телефон в той же сети.`,
+      `Нет связи с сервером ${API_URL}. Проверьте, что сервер приложения доступен.`,
       'network_error',
       0,
     );

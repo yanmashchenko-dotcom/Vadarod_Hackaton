@@ -26,6 +26,14 @@ class Settings(BaseSettings):
     llm_max_steps: int = 12
 
     database_url: str = "sqlite:///./risk.db"
+    # Источник банковских данных: zip | api | esb. Локальная БД приложения — отдельно.
+    data_source: str = "zip"
+    bank_zip_path: str = ""
+    bank_api_base_url: str = ""
+    bank_api_token: str = ""
+    bank_api_timeout_seconds: float = 5.0
+    bank_api_retries: int = 2
+    bank_api_poll_interval_seconds: float = 1.0
     cors_origins: str = "*"
     # Активный пользователь демо — синтетический профиль из материалов хакатона.
     owner_name: str = "Александр"

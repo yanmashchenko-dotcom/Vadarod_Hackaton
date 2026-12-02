@@ -31,6 +31,7 @@ from ..mock_bank import serializers, service
 from ..services.money import fmt_byn, from_minor
 from ..services import payroll, tax_draft
 from ..errors import BankError
+from ..integration.factory import get_provider
 from ..tools.registry import ToolContext, ToolRegistry
 from .llm import LLMError, LLMProvider, TextDelta, TurnComplete
 from .prompts import build_system_prompt
@@ -201,7 +202,8 @@ class AgentRunner:
         with SessionLocal() as db:
             audit.log(db, actor="user", action="agent.request", summary=user_text[:300], conversation_id=conv.id)
             db.commit()
-            ctx = ToolContext(db=db, settings=self.settings, conversation_id=conv.id)
+            ctx = ToolContext(db=db, settings=self.settings, conversation_id=conv.id,
+                              bank=get_provider(self.settings))
             date_question = user_text.strip().casefold().rstrip("?! .")
             if re.fullmatch(r"(?:какой (?:сейчас |сегодня )?год(?: сейчас)?|какая (?:сейчас |сегодня )?дата|какое сегодня число)", date_question):
                 text = f"Сегодня {today:%d.%m.%Y}."

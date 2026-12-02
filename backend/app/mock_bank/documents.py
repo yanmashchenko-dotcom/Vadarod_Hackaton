@@ -13,7 +13,7 @@ from sqlalchemy.orm import Session
 from .. import audit, clock
 from ..db import get_db
 from ..errors import InvalidState, NotFound, Unauthorized, ValidationFailed
-from ..models import Account, Client, Counterparty, Document, IdempotencyRecord
+from ..models import Account, Client, Counterparty, Document, IdempotencyRecord, Invoice, Transaction
 from ..schemas import (
     DocumentCreateIn,
     DocumentOut,
@@ -21,20 +21,10 @@ from ..schemas import (
     DocumentSignIn,
     OtpSentOut,
 )
-from ..seed_hackathon import BALANCES, CLIENTS, COUNTERPARTIES
 from ..services.money import to_minor
 from . import service
 
 router = APIRouter(prefix="/api/v1", tags=["spec-api"])
-
-CLIENT_COUNTERPARTIES = {
-    2000000020: ["CP-001", "CP-002", "CP-003"],
-    2000000021: ["CP-004", "CP-005"],
-    2000000022: ["CP-006"],
-    2000000030: ["CP-007", "CP-008", "CP-009", "CP-010"],
-    2000000031: ["CP-011", "CP-012", "CP-013"],
-    2000000032: ["CP-014", "CP-015"],
-}
 AMOUNT_KEY = "COMMON_COLUMNS_AMOUNT"
 PURPOSE_KEY = "PAYMENT_PURPOSE"
 NAME_KEY = "COMMON_COLUMNS_CONTRAGENT"
@@ -196,14 +186,13 @@ def sign_document(db: Session, client_id: int, doc_id: int, code: str, idem_key:
 @router.get("/accounts/{account_number}/balance", summary="Остаток счёта (спецификация банка)")
 def spec_balance(account_number: str, db: Session = Depends(get_db), _: str = Depends(require_demo_jwt)) -> dict:
     account = db.scalar(select(Account).where(Account.number == account_number).limit(1))
-    if account is not None:
-        client_id = next((cid for cid, _n, _u, _p, accs in CLIENTS if account_number in accs), 2000000020)
-        balance, currency = account.balance_minor / 100, account.currency
-    else:
-        match = next(((cid, val) for cid, num, val in BALANCES if num == account_number), None)
-        if match is None:
-            raise NotFound(f"Счёт {account_number} не найден", accountNumber=account_number)
-        client_id, balance, currency = match[0], match[1], "BYN"
+    if account is None:
+        raise NotFound(f"Счёт {account_number} не найден", accountNumber=account_number)
+    client_id = next(
+        (c.id for c in db.scalars(select(Client)) if account_number in (c.accounts or [])),
+        2000000020,
+    )
+    balance, currency = account.balance_minor / 100, account.currency
     return {
         "accountNumber": account_number,
         "clientId": client_id,
@@ -226,17 +215,62 @@ def spec_client(client_id: int, db: Session = Depends(get_db), _: str = Depends(
 @router.get("/clients/{client_id}/counterparties", summary="Контрагенты клиента (спецификация банка)")
 def spec_counterparties(client_id: int, unp: str | None = None, name: str | None = None,
                         db: Session = Depends(get_db), _: str = Depends(require_demo_jwt)) -> list[dict]:
-    codes = CLIENT_COUNTERPARTIES.get(client_id, [])
+    # Справочник клиента собираем из его исполненных документов: отдельной
+    # связи «клиент — контрагент» в банковской выписке нет.
+    names = {
+        doc.attributes.get(NAME_KEY)
+        for doc in list_documents(db, client_id)
+        if doc.attributes.get(NAME_KEY)
+    }
     rows = []
-    for code, cname, cupn, iban, bank in COUNTERPARTIES:
-        if code not in codes:
+    for cp in db.scalars(select(Counterparty).where(Counterparty.name.in_(names)).order_by(Counterparty.name)):
+        if unp and cp.unp != unp:
             continue
-        if unp and cupn != unp:
+        if name and name.lower() not in cp.name.lower():
             continue
-        if name and name.lower() not in cname.lower():
-            continue
-        rows.append({"counterparty_id": code, "name": cname, "unp": cupn, "account": iban, "bankName": bank})
+        rows.append({"counterparty_id": f"CP-{cp.id:03d}", "name": cp.name, "unp": cp.unp,
+                     "account": cp.iban, "bankName": cp.bank_name})
     return rows
+
+
+@router.get("/accounts/{account_number}/transactions", summary="Операции по счёту (спецификация банка)")
+def spec_transactions(account_number: str, limit: int = 50, date_from: date | None = None,
+                      date_to: date | None = None, db: Session = Depends(get_db),
+                      _: str = Depends(require_demo_jwt)) -> list[dict]:
+    account = db.scalar(select(Account).where(Account.number == account_number).limit(1))
+    if account is None:
+        raise NotFound(f"Счёт {account_number} не найден", accountNumber=account_number)
+    rows, _total = service.list_transactions(
+        db, limit=min(max(limit, 1), 200), date_from=date_from, date_to=date_to,
+        account_id=account.id,
+    )
+    return [{
+        "id": tx.id, "account_id": tx.account_id, "booked_at": tx.booked_at.isoformat(),
+        "direction": tx.direction, "amount": f"{tx.amount_minor / 100:.2f}",
+        "counterparty_id": tx.counterparty_id, "counterparty_name": tx.counterparty_name,
+        "purpose": tx.purpose, "category": tx.category, "needs_review": tx.needs_review,
+        "tax_period": tx.tax_period, "payment_id": tx.payment_id,
+    } for tx in rows]
+
+
+@router.get("/clients/{client_id}/invoices", summary="Счета на оплату клиента (спецификация банка)")
+def spec_invoices(client_id: int, db: Session = Depends(get_db),
+                  _: str = Depends(require_demo_jwt)) -> list[dict]:
+    paid = select(Transaction.invoice_id).where(Transaction.invoice_id.is_not(None))
+    rows = db.scalars(select(Invoice).where(Invoice.id.not_in(paid)).order_by(Invoice.received_at))
+    return [{
+        "id": inv.id, "client_id": client_id, "number": inv.number,
+        "date": inv.received_at.date().isoformat(), "due_date": None,
+        "amount": f"{inv.amount_minor / 100:.2f}",
+        "counterparty_name": inv.counterparty.name if inv.counterparty else "",
+        "status": "open",
+    } for inv in rows]
+
+
+@router.get("/clients/{client_id}/contracts", summary="Договоры клиента (спецификация банка)")
+def spec_contracts(client_id: int, _: str = Depends(require_demo_jwt)) -> list[dict]:
+    # В демо-наборе нет отдельного реестра договоров: реквизиты берутся из документов.
+    return []
 
 
 @router.get("/clients/{client_id}/documents", response_model=list[DocumentOut], summary="Документы клиента")
