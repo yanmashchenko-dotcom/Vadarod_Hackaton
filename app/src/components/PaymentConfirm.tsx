@@ -32,7 +32,7 @@ const haptic = (fn: () => Promise<void>) => {
 
 /**
  * Черновик платежа: пользователь видит реквизиты, даёт согласие на отправку кода,
- * вводит код из письма/Telegram и только после этого подписывает платёж.
+ * вводит код подтверждения и только после этого подписывает платёж.
  * Сам код и токен подтверждения в интерфейсе нигде не отображаются.
  */
 export function PaymentConfirm({ state, document, onRequestCode, onChoosePartial, onRefreshRisk, onOtpChange, onConfirm, onCancel, onClose }: Props) {
@@ -165,14 +165,14 @@ export function PaymentConfirm({ state, document, onRequestCode, onChoosePartial
         <View style={styles.notice}>
           <Ionicons name="lock-closed-outline" size={15} color={colors.petalRouge} />
           <Text style={[typography.small, { color: colors.textMuted, flex: 1 }]}>
-            Деньги не списаны. Подпись возможна только после вашего согласия и кода из письма/Telegram.
+            Деньги не списаны. Подпись возможна только после вашего согласия и кода подтверждения.
           </Text>
         </View>
       )}
 
       {(state.phase === 'code_sent' || (state.phase === 'failed' && state.channels.length > 0)) && (
         <View style={styles.channelBox}>
-          <Text style={[typography.small, { color: colors.text }]}>Код отправлен: {state.channels.join(', ') || 'на ваш канал'}</Text>
+          <Text style={[typography.small, { color: colors.text }]}>Код отправлен: {state.channels.map((channel) => channel === 'sms' ? 'SMS' : channel).join(', ') || 'на ваш канал'}</Text>
           {state.recipients.map((r) => (
             <Text key={r} style={[typography.small, { color: colors.textFaint }]}>Получатель: {r}</Text>
           ))}
@@ -184,7 +184,7 @@ export function PaymentConfirm({ state, document, onRequestCode, onChoosePartial
 
       {showCodeInput && !done && (
         <View style={styles.codeWrap}>
-          <Text style={styles.codeLabel}>Код из письма или Telegram</Text>
+          <Text style={styles.codeLabel}>Код подтверждения</Text>
           <TextInput
             style={styles.codeInput}
             value={state.otp}
@@ -195,7 +195,7 @@ export function PaymentConfirm({ state, document, onRequestCode, onChoosePartial
             placeholder="••••••"
             placeholderTextColor={colors.textFaint}
             accessibilityLabel="Код подтверждения из шести цифр"
-            accessibilityHint="Код приходит на вашу почту или в Telegram"
+            accessibilityHint="Код приходит по настроенному каналу"
           />
         </View>
       )}
@@ -233,7 +233,7 @@ export function PaymentConfirm({ state, document, onRequestCode, onChoosePartial
                 loading={submitting && state.action === 'send_code'}
                 disabled={submitting}
                 style={styles.btn}
-                accessibilityHint="Отправить код подтверждения на вашу почту или в Telegram"
+                accessibilityHint="Отправить код по настроенному каналу"
               />
             ))}
             <Button

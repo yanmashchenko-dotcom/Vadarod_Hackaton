@@ -63,7 +63,7 @@ export default function ProfileScreen() {
 
   const editable = !loading && !saving;
   const channels = meta.data?.otp_channels.map((channel) => (
-    channel === 'email' ? 'Почта' : channel === 'telegram' ? 'Telegram' : channel
+    channel === 'email' ? 'Почта' : channel === 'telegram' ? 'Telegram' : channel === 'sms' ? 'SMS' : channel
   ));
 
   return (

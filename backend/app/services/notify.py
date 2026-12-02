@@ -1,4 +1,4 @@
-"""Реальная отправка одноразового кода: Telegram Bot API и SMTP.
+"""Реальная отправка одноразового кода: Telegram Bot API, SMTP и Twilio SMS.
 
 В сообщении только код (и номер платежа в письме) — никаких сумм, контрагентов и иных
 банковских данных. Сам код не возвращается в API, не пишется в журнал и не
@@ -12,6 +12,7 @@ import httpx
 
 from ..config import Settings
 from ..errors import BankError
+from .send_sms import SmsError, send_otp_sms
 
 
 class NotifyError(BankError):
@@ -83,13 +84,28 @@ def _send_email(settings: Settings, code: str, payment_id: int) -> dict:
     return {"channel": "email", "recipient": mask_email(settings.owner_email), "status": "sent"}
 
 
+def _send_sms(settings: Settings, code: str) -> dict:
+    try:
+        send_otp_sms(settings.owner_phone, code, environ={
+            "TWILIO_ACCOUNT_SID": settings.twilio_account_sid,
+            "TWILIO_API_KEY_SID": settings.twilio_api_key_sid,
+            "TWILIO_API_KEY_SECRET": settings.twilio_api_key_secret,
+            "TWILIO_MESSAGING_SERVICE_SID": settings.twilio_messaging_service_sid,
+        })
+    except ValueError as exc:
+        raise NotifyNotConfigured(str(exc)) from exc
+    except SmsError as exc:
+        raise NotifyError(str(exc)) from exc
+    return {"channel": "sms", "recipient": f"+***{settings.owner_phone[-4:]}", "status": "sent"}
+
+
 def send_code(settings: Settings, code: str, payment_id: int, channels: list[str] | None = None) -> list[dict]:
     """Отправляет код по настроенным каналам. Возвращает только маски получателей."""
     targets = channels if channels is not None else settings.configured_otp_channels
     if not targets:
         raise NotifyNotConfigured(
             "Не настроен канал отправки кода. Укажите TELEGRAM_BOT_TOKEN/TELEGRAM_CHAT_ID "
-            "или SMTP_* и OWNER_EMAIL в backend/.env и перезапустите сервер."
+            "для Telegram, SMTP_* и OWNER_EMAIL для почты либо TWILIO_* и OWNER_PHONE для SMS."
         )
     sent: list[dict] = []
     for channel in targets:
@@ -97,4 +113,6 @@ def send_code(settings: Settings, code: str, payment_id: int, channels: list[str
             sent.append(_send_telegram(settings, code))
         elif channel == "email":
             sent.append(_send_email(settings, code, payment_id))
+        elif channel == "sms":
+            sent.append(_send_sms(settings, code))
     return sent

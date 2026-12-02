@@ -37,7 +37,7 @@ class Settings(BaseSettings):
     classification_confidence_threshold: float = 0.75
 
     # --- Второй фактор подтверждения платежей ---
-    # Каналы через запятую: telegram,email. Пусто — ни одного (подтверждение недоступно).
+    # Каналы через запятую: telegram,email,sms. Пусто — ни одного (подтверждение недоступно).
     otp_channels: str = "telegram,email"
     otp_ttl_seconds: int = 300
     otp_max_attempts: int = 5
@@ -53,6 +53,11 @@ class Settings(BaseSettings):
     smtp_from: str = ""
     smtp_use_tls: bool = True
     owner_email: str = ""
+    owner_phone: str = ""
+    twilio_account_sid: str = ""
+    twilio_api_key_sid: str = ""
+    twilio_api_key_secret: str = ""
+    twilio_messaging_service_sid: str = ""
 
     @property
     def otp_channel_list(self) -> list[str]:
@@ -67,6 +72,11 @@ class Settings(BaseSettings):
                 ready.append("telegram")
             elif c == "email" and self.smtp_host and self.smtp_user and self.smtp_password and self.owner_email:
                 ready.append("email")
+            elif c == "sms" and all((
+                self.owner_phone, self.twilio_account_sid, self.twilio_api_key_sid,
+                self.twilio_api_key_secret, self.twilio_messaging_service_sid,
+            )):
+                ready.append("sms")
         return ready
 
     @property
