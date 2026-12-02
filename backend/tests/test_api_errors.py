@@ -48,5 +48,5 @@ def test_manual_category_change_with_rule_reclassifies(client):
 def test_seed_shape(client):
     page = client.get("/bank/transactions", params={"limit": 200}).json()
     assert page["total"] >= 40
-    # 8 дополнительных контрагентов для классификации + 15 из материалов хакатона
-    assert len(client.get("/bank/counterparties").json()) == 23
+    # 8 для классификации, 15 из материалов хакатона и 3 новых демопоставщика
+    assert len(client.get("/bank/counterparties").json()) == 26

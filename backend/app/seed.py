@@ -15,7 +15,7 @@ from sqlalchemy.orm import Session
 from . import audit, clock
 from .config import get_settings
 from .models import Account, Client, Counterparty, Document, Invoice, PlannedOutflow, Transaction
-from .services import payroll
+from .services import payroll, supplier_risk
 from .services.money import fmt_byn
 
 ARCHIVE = Path(__file__).resolve().parents[1] / "data" / "bank_demo.zip"
@@ -41,6 +41,7 @@ def _dt(value: str | None) -> datetime | None:
 def seed(db: Session) -> None:
     if db.scalar(select(Account.id).limit(1)) is not None:
         payroll.seed_employees(db)
+        supplier_risk.seed_suppliers(db)
         db.commit()
         return
 
@@ -88,6 +89,7 @@ def seed(db: Session) -> None:
                               due_date=_dt(row["due_date"]), source=row.get("source", "history")))
 
     payroll.seed_employees(db)
+    supplier_risk.seed_suppliers(db)
     main = db.scalar(select(Account).where(Account.is_primary.is_(True)))
     client_id = get_settings().owner_client_id
     audit.log(db, actor="system", action="seed.loaded",

@@ -20,23 +20,37 @@ from dataclasses import dataclass, field
 from datetime import timedelta
 from typing import Any
 
+from pydantic import ValidationError
+from sqlalchemy import select
+
 from .. import audit, clock
 from ..config import Settings
 from ..db import SessionLocal
-from sqlalchemy import select
 
 from ..models import Transaction
 from ..mock_bank.search import normalize
 from ..mock_bank import serializers, service
-from ..services.money import fmt_byn, from_minor
-from ..services import payroll, tax_draft
+from ..services.money import fmt_byn, from_minor, to_minor
+from ..services import payroll, supplier_risk, tax_draft
 from ..errors import BankError
 from ..integration.factory import get_provider
-from ..tools.registry import ToolContext, ToolRegistry
+from ..tools.bank_tools import CreatePaymentParams
+from ..tools.registry import ToolContext, ToolRegistry, ToolResult
 from .llm import LLMError, LLMProvider, TextDelta, TurnComplete
 from .prompts import build_system_prompt
 
 MAX_TOOL_OUTPUT_CHARS = 12000
+
+PROGRAMMING_REQUEST = re.compile(
+    r"^\s*(?:пожалуйста[,\s]+)?"
+    r"(?:напиши(?:те)?|реализуй(?:те)?|сгенерируй(?:те)?|write|implement|generate)\s+"
+    r"(?:(?:мне|пример|пожалуйста|a|an|the)\s+)*"
+    r"(?:код\b(?!\s+(?:подтверждения|платежа|платежей|банка|валюты|операции|ошибки|доступа|из|для\s+входа)\b)"
+    r"|(?:скрипт|программу|алгоритм|script|program|code|algorithm)\b"
+    r"|(?:тернарн\w*|бинарн\w*|двоичн\w*)\s+поиск\b"
+    r"|(?:ternary|binary)\s+search\b)",
+    re.IGNORECASE,
+)
 
 
 @dataclass
@@ -71,12 +85,19 @@ class PendingSalaryRecipient:
 
 
 @dataclass
+class PendingSupplierPayment:
+    args: dict[str, Any]
+    warning: str
+
+
+@dataclass
 class Conversation:
     id: str
     messages: list[dict[str, Any]] = field(default_factory=list)
     pending_recipient: PendingRecipient | None = None
     pending_salary: payroll.PendingSalary | None = None
     pending_salary_recipient: PendingSalaryRecipient | None = None
+    pending_supplier_payment: PendingSupplierPayment | None = None
     offered_unpaid_salaries: bool = False
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
 
@@ -180,6 +201,20 @@ class AgentRunner:
         self.settings = settings
         self.store = store or ConversationStore()
 
+    def _execute_tool(self, conv: Conversation, ctx: ToolContext, name: str, args: dict[str, Any]) -> ToolResult:
+        if name == "create_payment":
+            try:
+                payment = CreatePaymentParams.model_validate(args)
+            except ValidationError:
+                return self.registry.execute(ctx, name, args)
+            warning = supplier_risk.first_payment_warning(ctx.db, payment.counterparty_id)
+            if warning:
+                text = (f"Это первый перевод этому поставщику. По демореестру риск повышен. {warning} "
+                        f"Подготовить перевод на {fmt_byn(to_minor(payment.amount))}? Ответь «да» или «нет».")
+                conv.pending_supplier_payment = PendingSupplierPayment(payment.model_dump(mode="json"), text)
+                return ToolResult(name, True, {"supplier_confirmation_required": True}, text, 0)
+        return self.registry.execute(ctx, name, args)
+
     async def run(self, user_text: str, conversation_id: str | None = None) -> AsyncIterator[dict[str, Any]]:
         conv = self.store.get_or_create(conversation_id)
         async with conv.lock:
@@ -202,9 +237,31 @@ class AgentRunner:
         with SessionLocal() as db:
             audit.log(db, actor="user", action="agent.request", summary=user_text[:300], conversation_id=conv.id)
             db.commit()
+            if PROGRAMMING_REQUEST.match(user_text):
+                text = "Я могу помочь со счетами, переводами, контрагентами и налогами ИП. Что нужно по банку?"
+                conv.messages.append({"role": "assistant", "content": text})
+                yield {"type": "done", "text": text, "steps": [], "conversation_id": conv.id}
+                return
             ctx = ToolContext(db=db, settings=self.settings, conversation_id=conv.id,
                               bank=get_provider(self.settings))
             date_question = user_text.strip().casefold().rstrip("?! .")
+            if pending_supplier := conv.pending_supplier_payment:
+                if date_question in {"да", "да, продолжай", "подтверждаю"}:
+                    conv.pending_supplier_payment = None
+                    result = self.registry.execute(ctx, "create_payment", pending_supplier.args)
+                    text = result.summary
+                    if result.ok and result.ui_event:
+                        yield result.ui_event
+                        if not result.data.get("risk"):
+                            text += ". Проверь реквизиты в карточке."
+                elif date_question in {"нет", "нет, отмена", "отмени", "отмена"}:
+                    conv.pending_supplier_payment = None
+                    text = "Хорошо, перевод отменён. Черновик не создан."
+                else:
+                    text = pending_supplier.warning
+                conv.messages.append({"role": "assistant", "content": text})
+                yield {"type": "done", "text": text, "steps": [], "conversation_id": conv.id}
+                return
             if re.fullmatch(r"(?:какой (?:сейчас |сегодня )?год(?: сейчас)?|какая (?:сейчас |сегодня )?дата|какое сегодня число)", date_question):
                 text = f"Сегодня {today:%d.%m.%Y}."
                 conv.messages.append({"role": "assistant", "content": text})
@@ -380,7 +437,7 @@ class AgentRunner:
                         conv.pending_salary = None
 
                 if salary:
-                    result = self.registry.execute(ctx, "create_payment", {
+                    result = self._execute_tool(conv, ctx, "create_payment", {
                         "counterparty_id": salary.counterparty_id, "amount": str(from_minor(salary.requested)),
                         "purpose": payroll.SALARY_PURPOSE,
                     })
@@ -408,7 +465,7 @@ class AgentRunner:
                 conv.pending_recipient = None
                 if len(choices) == 1 and not bank_selected:
                     cp_id, name, _ = choices[0]
-                    result = self.registry.execute(ctx, "create_payment", {
+                    result = self._execute_tool(conv, ctx, "create_payment", {
                         "counterparty_id": cp_id, "amount": pending.amount, "purpose": pending.purpose,
                     })
                     if result.ok and result.ui_event:
@@ -473,7 +530,7 @@ class AgentRunner:
                         lookup = alternate
                 candidates = lookup.data.get("matches", [])
                 if lookup.data.get("exact") and not lookup.data.get("ambiguous") and candidates:
-                    result = self.registry.execute(ctx, "create_payment", {
+                    result = self._execute_tool(conv, ctx, "create_payment", {
                         "counterparty_id": candidates[0]["id"], "amount": amount, "purpose": purpose,
                     })
                     text = result.summary
@@ -540,11 +597,15 @@ class AgentRunner:
                         title, icon = self.registry.meta(call.name)
                         yield {"type": "tool_call", "id": call.id, "name": call.name, "title": title, "icon": icon,
                                "input": call.input}
-                        res = self.registry.execute(ctx, call.name, call.input)
+                        res = self._execute_tool(conv, ctx, call.name, call.input)
                         step = {"id": call.id, "name": call.name, "title": title, "icon": icon, "input": call.input,
                                 "ok": res.ok, "summary": res.summary, "duration_ms": res.duration_ms}
                         steps.append(step)
                         yield {"type": "tool_result", **step, "output": res.data}
+                        if res.data.get("supplier_confirmation_required"):
+                            conv.messages[-1] = {"role": "assistant", "content": res.summary}
+                            yield {"type": "done", "text": res.summary, "steps": steps, "conversation_id": conv.id}
+                            return
                         if call.name == "find_counterparty" and res.data.get("ambiguous"):
                             options = "\n".join(
                                 f"• {item['name']} — УНП {item['unp']}"
